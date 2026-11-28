@@ -145,6 +145,18 @@ def main():
         )
         require(entx_pt == data, f"unexpected entx decrypt output: {entx_pt!r}")
 
+        auto_plain = (
+            b"Security teams inspect unknown network captures and configuration payloads "
+            b"every morning to verify decoded fields."
+        )
+        auto_layered = base64.b64encode(gzip.compress(auto_plain, mtime=0))
+        analyze_out = trace_cli(binary, directory, ["analyze", "--json"], auto_layered)
+        require(b'"schema_version": 1' in analyze_out, "unexpected analyze --json output")
+        auto_out = trace_cli(binary, directory, ["auto", "-q"], auto_layered)
+        require(auto_out == auto_plain, f"unexpected auto -q output: {auto_out!r}")
+        manual_out = trace_cli(binary, directory, ["manual", "--no-pager", "auto"])
+        require(b"ENTROX-AUTO(1)" in manual_out, "unexpected manual auto output")
+
     print("Entrox Linux offline-runtime checks passed with zero traced network syscalls")
 
 

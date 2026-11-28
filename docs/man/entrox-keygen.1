@@ -1,0 +1,22 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH ENTROX-KEYGEN 1  "Entrox 0.1.0" "Entrox Reference"
+.SH NAME
+entrox\-keygen \- Generate a secret key file without overwriting an existing file
+.SH SYNOPSIS
+\fBentrox keygen\fR [\fB\-a\fR|\fB\-\-algo\fR] [\fB\-\-curve\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-o\fR|\fB\-\-output\fR> 
+.SH DESCRIPTION
+Generate a secret key file without overwriting an existing file
+.SH OPTIONS
+.TP
+\fB\-a\fR, \fB\-\-algo\fR \fI<ALGO>\fR [default: age]
+Key type: age (default X25519 keypair) or raw (32\-byte key hex for ENTX)
+.TP
+\fB\-\-curve\fR \fI<CURVE>\fR [default: x25519]
+Asymmetric curve selection (x25519)
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fI<PATH>\fR
+Destination path for the newly generated secret file (never overwrites)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

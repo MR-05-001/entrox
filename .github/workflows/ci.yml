@@ -39,6 +39,8 @@ jobs:
         run: cargo test --locked --offline --workspace
       - name: Generated algorithm catalog
         run: cargo --offline xtask docs --check
+      - name: Tier-1 intelligence calibration
+        run: cargo --offline xtask calibrate --check
       - name: Release build
         run: cargo build --release --locked --offline -p entrox
       - name: Python codec reference vectors (T-02)
@@ -62,9 +64,12 @@ jobs:
       - name: Crypto memory benchmarks (§6.5 / §14)
         if: runner.os == 'Linux'
         run: python3 scripts/check_crypto_bench.py target/release/entrox
-      - name: Render algorithm man page
+      - name: Render manual pages
         if: runner.os == 'Linux'
-        run: groff -man -Tutf8 -z docs/man/entrox-algorithms.7
+        run: |
+          for page in docs/man/*; do
+            groff -man -Tutf8 -z "$page"
+          done
       - name: Isolated Linux runtime (T-32)
         if: runner.os == 'Linux'
         run: sudo unshare --net -- runuser -u "$USER" -- python3 scripts/check_offline.py target/release/entrox

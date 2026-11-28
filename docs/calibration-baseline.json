@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "seed": 5871781006564002453,
+  "constants": {
+    "gamma_det": 0.7,
+    "gamma_stat": 0.35,
+    "shrink_n": 24.0,
+    "chain_conf_weight": 0.35,
+    "chain_term_weight": 0.65,
+    "depth_penalty": 0.01,
+    "weak_gain_min": 0.15,
+    "dict_cov_min": 0.6,
+    "multiple_cmp_k": 0.03,
+    "ambiguity_margin": 0.03
+  },
+  "train_total": 507,
+  "train_passed": 506,
+  "eval_total": 510,
+  "eval_passed": 508,
+  "random_negatives_total": 1000,
+  "random_false_positives": 3,
+  "random_false_positive_rate": 0.003,
+  "families": {
+    "base32": {
+      "total": 2,
+      "passed": 2
+    },
+    "base64": {
+      "total": 2,
+      "passed": 2
+    },
+    "caesar": {
+      "total": 1,
+      "passed": 1
+    },
+    "gzip": {
+      "total": 1,
+      "passed": 1
+    },
+    "hex": {
+      "total": 2,
+      "passed": 2
+    },
+    "layered_b64_gzip": {
+      "total": 1,
+      "passed": 1
+    },
+    "layered_b64_hex_rot13": {
+      "total": 1,
+      "passed": 1
+    },
+    "plain_text": {
+      "total": 2,
+      "passed": 2
+    },
+    "random_negative": {
+      "total": 1000,
+      "passed": 997
+    },
+    "short_input": {
+      "total": 1,
+      "passed": 1
+    },
+    "structured": {
+      "total": 2,
+      "passed": 2
+    },
+    "xor_single": {
+      "total": 2,
+      "passed": 2
+    }
+  }
+}

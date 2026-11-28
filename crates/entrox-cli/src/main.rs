@@ -3,13 +3,16 @@ mod command_io;
 mod file_output;
 mod hardening;
 mod key_input;
+mod manual;
 mod output;
 mod sensitive_output;
 mod tty;
 
+use std::fs::File;
 use std::io::{self, BufWriter, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{error::ErrorKind as CliErrorKind, Parser};
 use entrox_core::crypto::{
@@ -26,21 +29,33 @@ use entrox_core::crypto::{
     parse_byte_size, Envelope,
 };
 use entrox_core::error::Guardrail;
+use entrox_core::intel::sampler::SampledInput;
+use entrox_core::intel::solver::{
+    analyze_sampled, auto_direction, solve_auto, validate_auto_options, AutoOutcome,
+    AutoResultEntry, SolverOptions,
+};
+use entrox_core::intel::{AnalysisStatus, BudgetSnapshot, CalibratedConfig, OutputKind};
 use entrox_core::registry::Operation;
+use entrox_core::spec::SolverTier;
 use entrox_core::{
     hashing,
     traits::{Direction, Execution},
     EntroxError, Pipeline, DEFAULT_MAX_EXPANDED_BYTES,
 };
+use serde::Serialize;
+use tempfile::NamedTempFile;
 use zeroize::Zeroize;
 
-use cli::{Cli, CodecArgs, Command, DecryptArgs, EncryptArgs, IoArgs, KeygenArgs, StreamLimits};
+use cli::{
+    AnalyzeArgs, AutoArgs, Cli, CodecArgs, Command, DecryptArgs, EncryptArgs, IoArgs, KeygenArgs,
+    StreamLimits,
+};
 use key_input::MissingBehavior;
 
 fn main() -> ExitCode {
     match Cli::try_parse() {
         Ok(cli) => match execute(cli.command) {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(code) => code,
             Err(error) => failure(error),
         },
         Err(error)
@@ -60,42 +75,56 @@ fn main() -> ExitCode {
     }
 }
 
-fn execute(command: Command) -> Result<(), EntroxError> {
+fn execute(command: Command) -> Result<ExitCode, EntroxError> {
     match command {
-        Command::Encode(args) => run_codec(&args, Direction::Encode),
-        Command::Decode(args) => run_codec(&args, Direction::Decode),
-        Command::Encrypt(args) => run_encrypt(args),
-        Command::Decrypt(args) => run_decrypt(args),
-        Command::Keygen(args) => run_keygen(args),
+        Command::Analyze(args) => run_analyze(&args),
+        Command::Auto(args) => run_auto(args),
+        Command::Encode(args) => run_codec(&args, Direction::Encode).map(|()| ExitCode::SUCCESS),
+        Command::Decode(args) => run_codec(&args, Direction::Decode).map(|()| ExitCode::SUCCESS),
+        Command::Encrypt(args) => run_encrypt(args).map(|()| ExitCode::SUCCESS),
+        Command::Decrypt(args) => run_decrypt(args).map(|()| ExitCode::SUCCESS),
+        Command::Keygen(args) => run_keygen(args).map(|()| ExitCode::SUCCESS),
         Command::Compress(args) => run_operation(
             Execution::for_name(&args.algo, Direction::Compress, None)?,
             StreamLimits::default(),
             &args.io,
-        ),
+        )
+        .map(|()| ExitCode::SUCCESS),
         Command::Decompress { args, limits } => run_operation(
             Execution::for_name(&args.algo, Direction::Decompress, None)?,
             limits,
             &args.io,
-        ),
+        )
+        .map(|()| ExitCode::SUCCESS),
         Command::Hash { algo, io } => {
             let execution = Execution::for_name(&algo, Direction::Hash, None)?;
             if execution.operation() == Operation::Md5 {
                 warn_legacy_hash();
             }
-            run_operation(execution, StreamLimits::default(), &io)
+            run_operation(execution, StreamLimits::default(), &io).map(|()| ExitCode::SUCCESS)
         }
         Command::Verify {
             algo,
             expected,
             input,
-        } => run_verify(&algo, &expected, &input),
-        Command::Pipe { recipe, limits, io } => run_digest(&Pipeline::parse(&recipe)?, limits, &io),
-        Command::List => Ok(output::list(command_io::stdout()?.lock())?),
+        } => run_verify(&algo, &expected, &input).map(|()| ExitCode::SUCCESS),
+        Command::Pipe { recipe, limits, io } => {
+            run_digest(&Pipeline::parse(&recipe)?, limits, &io).map(|()| ExitCode::SUCCESS)
+        }
+        Command::List => {
+            output::list(command_io::stdout()?.lock())?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Explain { operation } => {
             let operation = Operation::by_name(&operation)
                 .or_else(|| Operation::by_recipe(&operation))
                 .ok_or(EntroxError::Usage("unknown operation; see list"))?;
-            Ok(output::explain(command_io::stdout()?.lock(), operation)?)
+            output::explain(command_io::stdout()?.lock(), operation)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Manual(args) => {
+            manual::run_manual(&args)?;
+            Ok(ExitCode::SUCCESS)
         }
     }
 }
@@ -625,6 +654,553 @@ fn run_verify(algorithm: &str, expected: &str, path: &Path) -> Result<(), Entrox
     } else {
         Err(EntroxError::VerifyMismatch)
     }
+}
+
+fn run_analyze(args: &AnalyzeArgs) -> Result<ExitCode, EntroxError> {
+    let (mut sampled, _keep_handle) = open_sampled_input(&args.input, args.max_input_bytes)?;
+    let _ = &mut sampled;
+    let report = analyze_sampled(&sampled, &CalibratedConfig::default());
+
+    let stdout = command_io::stdout()?;
+    let mut lock = stdout.lock();
+    if args.json {
+        #[derive(Serialize)]
+        struct InputSummary {
+            bytes: u64,
+            blake3: String,
+        }
+        #[derive(Serialize)]
+        struct StatsSummary {
+            length: usize,
+            distinct_bytes: usize,
+            entropy: f64,
+            plugin_entropy: f64,
+            printable_ratio: f64,
+            whitespace_ratio: f64,
+            control_ratio: f64,
+            utf8_valid: bool,
+            ioc_az: f64,
+            chi_squared_en: f64,
+            bigram_score: f64,
+            alphabet: &'static str,
+            crypto_wall_z: Option<f64>,
+            is_random_like: bool,
+            looks_encoded_blob: bool,
+        }
+        #[derive(Serialize)]
+        struct FormatSummary {
+            magic: Option<String>,
+            mime: Option<&'static str>,
+            structured: Option<&'static str>,
+            encrypted: Option<&'static str>,
+            unsupported_container: Option<&'static str>,
+        }
+        #[derive(Serialize)]
+        struct TerminalSummary {
+            total: f64,
+            s_det: f64,
+            s_stat: f64,
+            s_stat_adj: f64,
+            dict_coverage: f64,
+        }
+        #[derive(Serialize)]
+        struct AnalyzeJson {
+            schema_version: u8,
+            command: &'static str,
+            exit_code: u8,
+            status: &'static str,
+            input: InputSummary,
+            stats: StatsSummary,
+            format: FormatSummary,
+            terminal: TerminalSummary,
+            candidate_hints: Vec<String>,
+        }
+
+        let payload = AnalyzeJson {
+            schema_version: 1,
+            command: "analyze",
+            exit_code: 0,
+            status: "ok",
+            input: InputSummary {
+                bytes: report.input_bytes,
+                blake3: report.input_blake3,
+            },
+            stats: StatsSummary {
+                length: report.stats.length,
+                distinct_bytes: report.stats.distinct_bytes,
+                entropy: round4(report.stats.entropy),
+                plugin_entropy: round4(report.stats.plugin_entropy),
+                printable_ratio: round4(report.stats.printable_ratio),
+                whitespace_ratio: round4(report.stats.whitespace_ratio),
+                control_ratio: round4(report.stats.control_ratio),
+                utf8_valid: report.stats.utf8_valid,
+                ioc_az: round4(report.stats.ioc_az),
+                chi_squared_en: if report.stats.chi_squared_en.is_finite() {
+                    round4(report.stats.chi_squared_en)
+                } else {
+                    1_000_000.0
+                },
+                bigram_score: round4(report.stats.bigram_score),
+                alphabet: report.stats.alphabet.as_str(),
+                crypto_wall_z: report.stats.crypto_wall_z.map(round4),
+                is_random_like: report.stats.is_random_like,
+                looks_encoded_blob: report.stats.looks_encoded_blob,
+            },
+            format: FormatSummary {
+                magic: report.format.magic,
+                mime: report.format.mime,
+                structured: report.format.structured,
+                encrypted: report.format.encrypted.map(|e| e.as_str()),
+                unsupported_container: report.format.unsupported_container,
+            },
+            terminal: TerminalSummary {
+                total: round4(report.terminal.total),
+                s_det: round4(report.terminal.s_det),
+                s_stat: round4(report.terminal.s_stat),
+                s_stat_adj: round4(report.terminal.s_stat_adj),
+                dict_coverage: round4(report.terminal.dict_coverage),
+            },
+            candidate_hints: report.candidate_hints,
+        };
+        serde_json::to_writer_pretty(&mut lock, &payload)
+            .map_err(|e| EntroxError::Io(io::Error::other(e)))?;
+        writeln!(lock)?;
+        lock.flush()?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    writeln!(
+        lock,
+        "input: {} bytes (blake3: {})",
+        report.input_bytes,
+        tty::visible(&report.input_blake3)
+    )?;
+    writeln!(
+        lock,
+        "alphabet: {} | printable: {:.1}% | utf8: {} | random_like: {} | encoded_blob: {}",
+        tty::visible(report.stats.alphabet.as_str()),
+        report.stats.printable_ratio * 100.0,
+        report.stats.utf8_valid,
+        report.stats.is_random_like,
+        report.stats.looks_encoded_blob,
+    )?;
+    writeln!(
+        lock,
+        "entropy: {:.4} b/B (mm {:.4}) | ioc: {:.4} | chi2: {:.2} | bigram: {:.4}",
+        report.stats.entropy,
+        report.stats.plugin_entropy,
+        report.stats.ioc_az,
+        report.stats.chi_squared_en,
+        report.stats.bigram_score,
+    )?;
+    if let Some(magic) = &report.format.magic {
+        writeln!(
+            lock,
+            "magic: {} (mime: {})",
+            tty::visible(magic),
+            tty::visible(report.format.mime.unwrap_or("application/octet-stream"))
+        )?;
+    }
+    if let Some(structured) = report.format.structured {
+        writeln!(lock, "structured: {}", tty::visible(structured))?;
+    }
+    if let Some(enc) = report.format.encrypted {
+        writeln!(lock, "encrypted: {}", tty::visible(enc.as_str()))?;
+    }
+    if let Some(unsup) = report.format.unsupported_container {
+        writeln!(lock, "unsupported: {}", tty::visible(unsup))?;
+    }
+    writeln!(
+        lock,
+        "terminal_score: {:.4} (det={:.4}, stat={:.4}, adj={:.4}, dict={:.1}%)",
+        report.terminal.total,
+        report.terminal.s_det,
+        report.terminal.s_stat,
+        report.terminal.s_stat_adj,
+        report.terminal.dict_coverage * 100.0,
+    )?;
+    if report.candidate_hints.is_empty() {
+        writeln!(lock, "candidate_hints: none")?;
+    } else {
+        let joined = report.candidate_hints.join(", ");
+        writeln!(lock, "candidate_hints: {}", tty::visible(&joined))?;
+    }
+    lock.flush()?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_auto(args: AutoArgs) -> Result<ExitCode, EntroxError> {
+    if args.hint.len() > 1 {
+        return Err(EntroxError::Usage("--hint may be specified at most once"));
+    }
+    let hint = match args.hint.first() {
+        Some(raw) => Some(resolve_auto_op(raw, "--hint")?),
+        None => None,
+    };
+    let only = if args.only.is_empty() {
+        None
+    } else {
+        Some(
+            args.only
+                .iter()
+                .map(|raw| resolve_auto_op(raw, "--only"))
+                .collect::<Result<Vec<_>, _>>()?,
+        )
+    };
+    let exclude = args
+        .exclude
+        .iter()
+        .map(|raw| resolve_auto_op(raw, "--exclude"))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let max_memory_raw = parse_byte_size(&args.max_memory)?;
+    let max_memory_bytes = usize::try_from(max_memory_raw).unwrap_or(usize::MAX);
+    let threads = resolve_threads(args.threads)?;
+    let timeout = resolve_timeout(args.timeout.as_deref())?;
+
+    let opts = SolverOptions {
+        max_depth: args.max_depth,
+        beam_width: args.beam_width,
+        max_nodes: args.max_nodes,
+        timeout,
+        max_memory_bytes,
+        max_expansion: args.max_expansion,
+        min_confidence: args.min_confidence,
+        top: args.top,
+        threads,
+        only,
+        exclude,
+        hint,
+        config: CalibratedConfig::default(),
+    };
+    validate_auto_options(&opts)?;
+
+    let (mut sampled, input_handle) = match open_sampled_input(&args.io.input, args.max_input_bytes)
+    {
+        Ok(pair) => pair,
+        Err(EntroxError::Guardrail(guardrail)) if args.json => {
+            let code = EntroxError::Guardrail(guardrail).exit_code();
+            let outcome = AutoOutcome {
+                status: AnalysisStatus::Guardrail,
+                exit_code: code,
+                input_bytes: args.max_input_bytes.unwrap_or(0),
+                input_blake3: String::new(),
+                hint_tried: hint.map(|h| h.spec().id.to_owned()),
+                hint_matched_first_layer: hint.map(|_| false),
+                short_input_notice: false,
+                results: Vec::new(),
+                warnings: vec![guardrail.to_string()],
+                budget: BudgetSnapshot::default(),
+                guardrail: Some(guardrail),
+            };
+            emit_auto_json(&outcome)?;
+            return Ok(ExitCode::from(code));
+        }
+        Err(err) => return Err(err),
+    };
+
+    let needs_payload = !args.dry_run && (!command_io::is_stdio(&args.io.output) || !args.json);
+    let mut staged = if needs_payload {
+        Some(NamedTempFile::new()?)
+    } else {
+        None
+    };
+
+    let outcome = solve_auto(
+        &mut sampled,
+        &opts,
+        staged
+            .as_mut()
+            .map(|tmp| tmp.as_file_mut() as &mut dyn Write),
+    )?;
+
+    if outcome.status == AnalysisStatus::Solved && !args.dry_run {
+        if command_io::is_stdio(&args.io.output) {
+            if !args.json {
+                let stdout = command_io::stdout()?;
+                if outcome
+                    .results
+                    .first()
+                    .is_some_and(|r| r.output.kind != OutputKind::Text)
+                    && !args.io.force
+                    && stdout.is_terminal()
+                {
+                    return Err(EntroxError::RawTerminalOutput);
+                }
+                if let Some(ref mut tmp) = staged {
+                    tmp.as_file_mut().seek(SeekFrom::Start(0))?;
+                    let mut lock = stdout.lock();
+                    io::copy(tmp.as_file_mut(), &mut lock)?;
+                    lock.flush()?;
+                }
+            }
+        } else if let Some(ref mut tmp) = staged {
+            let mut copy_err: Option<EntroxError> = None;
+            let io_res = file_output::publish(
+                &args.io.output,
+                input_handle.as_ref(),
+                args.io.force,
+                |dst| {
+                    if let Err(err) = tmp.as_file_mut().seek(SeekFrom::Start(0)) {
+                        copy_err = Some(EntroxError::Io(err));
+                        return Err(io::Error::other("seek failed"));
+                    }
+                    io::copy(tmp.as_file_mut(), dst)?;
+                    dst.flush()
+                },
+            );
+            if let Some(err) = copy_err {
+                return Err(err);
+            }
+            io_res?;
+        }
+    }
+
+    if args.json {
+        emit_auto_json(&outcome)?;
+    } else if !args.quiet {
+        emit_auto_stderr(&outcome, args.verbose);
+    }
+
+    Ok(ExitCode::from(outcome.exit_code))
+}
+
+fn resolve_auto_op(raw: &str, flag: &str) -> Result<Operation, EntroxError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(EntroxError::Usage(match flag {
+            "--hint" => "empty operation in --hint",
+            "--only" => "empty operation in --only",
+            _ => "empty operation in --exclude",
+        }));
+    }
+    let op = Operation::by_name(trimmed)
+        .or_else(|| Operation::by_recipe(trimmed))
+        .ok_or(match flag {
+            "--hint" => EntroxError::Usage("unknown operation in --hint"),
+            "--only" => EntroxError::Usage("unknown operation in --only"),
+            _ => EntroxError::Usage("unknown operation in --exclude"),
+        })?;
+    if flag == "--hint"
+        && (op.spec().solver_tier != SolverTier::Tier1Fast || auto_direction(op).is_none())
+    {
+        return Err(EntroxError::Usage(
+            "--hint operation does not support auto decoding or decompression",
+        ));
+    }
+    Ok(op)
+}
+
+fn resolve_threads(cli_threads: Option<usize>) -> Result<usize, EntroxError> {
+    if let Some(n) = cli_threads {
+        if n == 0 {
+            return Err(EntroxError::Usage("--threads must be at least 1"));
+        }
+        return Ok(n);
+    }
+    if let Some(env_val) = std::env::var_os("ENTROX_THREADS") {
+        let s = env_val
+            .to_str()
+            .ok_or(EntroxError::Usage("ENTROX_THREADS must be valid UTF-8"))?;
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            let parsed = trimmed
+                .parse::<usize>()
+                .map_err(|_| EntroxError::Usage("ENTROX_THREADS must be a positive integer"))?;
+            if parsed == 0 {
+                return Err(EntroxError::Usage("ENTROX_THREADS must be at least 1"));
+            }
+            return Ok(parsed);
+        }
+    }
+    Ok(0)
+}
+
+fn resolve_timeout(cli_timeout: Option<&str>) -> Result<Option<Duration>, EntroxError> {
+    if let Some(raw) = cli_timeout {
+        return parse_timeout(raw);
+    }
+    if let Some(env_val) = std::env::var_os("ENTROX_TIMEOUT") {
+        let s = env_val
+            .to_str()
+            .ok_or(EntroxError::Usage("ENTROX_TIMEOUT must be valid UTF-8"))?;
+        if !s.trim().is_empty() {
+            return parse_timeout(s);
+        }
+    }
+    Ok(SolverOptions::default().timeout)
+}
+
+fn parse_timeout(raw: &str) -> Result<Option<Duration>, EntroxError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(EntroxError::Usage("invalid timeout duration"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "none" | "off") {
+        return Ok(None);
+    }
+    if let Some(ms_str) = lower.strip_suffix("ms") {
+        let ms = ms_str
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| EntroxError::Usage("invalid millisecond timeout duration"))?;
+        return if ms == 0 {
+            Ok(None)
+        } else if ms > 86_400_000 {
+            Err(EntroxError::Usage("timeout duration exceeds 24 hours"))
+        } else {
+            Ok(Some(Duration::from_millis(ms)))
+        };
+    }
+    if let Some(min_str) = lower.strip_suffix('m') {
+        let mins = min_str
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| EntroxError::Usage("invalid minute timeout duration"))?;
+        let secs = mins
+            .checked_mul(60)
+            .ok_or(EntroxError::Usage("timeout duration overflows"))?;
+        return if secs == 0 {
+            Ok(None)
+        } else if secs > 86_400 {
+            Err(EntroxError::Usage("timeout duration exceeds 24 hours"))
+        } else {
+            Ok(Some(Duration::from_secs(secs)))
+        };
+    }
+    let sec_str = lower.strip_suffix('s').unwrap_or(&lower).trim();
+    let secs = sec_str
+        .parse::<f64>()
+        .map_err(|_| EntroxError::Usage("invalid timeout duration"))?;
+    if !secs.is_finite() || secs < 0.0 || secs > 86_400.0 {
+        return Err(EntroxError::Usage(
+            "timeout duration must be between 0 and 24 hours",
+        ));
+    }
+    if secs == 0.0 {
+        Ok(None)
+    } else {
+        Ok(Some(Duration::from_secs_f64(secs)))
+    }
+}
+
+fn open_sampled_input(
+    path: &Path,
+    max_input_bytes: Option<u64>,
+) -> Result<(SampledInput, Option<File>), EntroxError> {
+    if command_io::is_stdio(path) {
+        let stdin = command_io::stdin_if_connected()?;
+        let sampled = SampledInput::from_reader(stdin.lock(), max_input_bytes)?;
+        return Ok((sampled, None));
+    }
+    let file = command_io::open_regular_file(path)?;
+    let clone = file.try_clone()?;
+    let sampled = SampledInput::from_file(clone, max_input_bytes)?;
+    Ok((sampled, Some(file)))
+}
+
+fn emit_auto_json(outcome: &AutoOutcome) -> Result<(), EntroxError> {
+    #[derive(Serialize)]
+    struct JsonInputInfo<'a> {
+        bytes: u64,
+        blake3: &'a str,
+    }
+    #[derive(Serialize)]
+    struct AutoJsonPayload<'a> {
+        schema_version: u8,
+        command: &'static str,
+        exit_code: u8,
+        status: AnalysisStatus,
+        input: JsonInputInfo<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hint_tried: &'a Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hint_matched_first_layer: &'a Option<bool>,
+        results: &'a [AutoResultEntry],
+        warnings: &'a [String],
+        budget: &'a BudgetSnapshot,
+    }
+
+    let payload = AutoJsonPayload {
+        schema_version: 1,
+        command: "auto",
+        exit_code: outcome.exit_code,
+        status: outcome.status,
+        input: JsonInputInfo {
+            bytes: outcome.input_bytes,
+            blake3: &outcome.input_blake3,
+        },
+        hint_tried: &outcome.hint_tried,
+        hint_matched_first_layer: &outcome.hint_matched_first_layer,
+        results: &outcome.results,
+        warnings: &outcome.warnings,
+        budget: &outcome.budget,
+    };
+
+    let stdout = command_io::stdout()?;
+    let mut lock = stdout.lock();
+    serde_json::to_writer_pretty(&mut lock, &payload)
+        .map_err(|e| EntroxError::Io(io::Error::other(e)))?;
+    writeln!(lock)?;
+    lock.flush()?;
+    Ok(())
+}
+
+fn emit_auto_stderr(outcome: &AutoOutcome, verbose: u8) {
+    let mut err = io::stderr().lock();
+    let _ = writeln!(
+        err,
+        "entrox auto: status={} input={}B nodes={} elapsed={}ms",
+        tty::visible(outcome.status.as_str()),
+        outcome.input_bytes,
+        outcome.budget.nodes,
+        outcome.budget.elapsed_ms,
+    );
+    if let Some(best) = outcome.results.first() {
+        let chain_str: Vec<String> = best
+            .chain
+            .iter()
+            .map(|step| {
+                if step.params.is_empty() {
+                    format!("{}:{}", step.op, step.direction)
+                } else {
+                    let params: Vec<String> = step
+                        .params
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect();
+                    format!("{}:{}({})", step.op, step.direction, params.join(","))
+                }
+            })
+            .collect();
+        let _ = writeln!(
+            err,
+            "entrox auto: #1 confidence={:.4} chain=[{}] ({})",
+            best.confidence,
+            tty::visible(&chain_str.join(" -> ")),
+            tty::visible(&best.reason),
+        );
+    }
+    if verbose > 0 {
+        for entry in &outcome.results {
+            let _ = writeln!(
+                err,
+                "entrox auto: rank={} conf={:.4} out={}B reason={}",
+                entry.rank,
+                entry.confidence,
+                entry.output.bytes,
+                tty::visible(&entry.reason),
+            );
+        }
+    }
+    for warning in &outcome.warnings {
+        let _ = writeln!(err, "entrox auto: warning: {}", tty::visible(warning));
+    }
+}
+
+fn round4(val: f64) -> f64 {
+    (val * 10_000.0).round() / 10_000.0
 }
 
 fn warn_legacy_hash() {

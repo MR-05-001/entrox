@@ -1,10 +1,14 @@
 use std::path::PathBuf;
 
-use clap::{Args, ColorChoice, Parser, Subcommand};
+use clap::{ArgAction, Args, ColorChoice, Parser, Subcommand};
+use entrox_core::intel::{
+    DEFAULT_BEAM_WIDTH, DEFAULT_MAX_DEPTH, DEFAULT_MAX_EXPANSION, DEFAULT_MAX_NODES,
+    DEFAULT_MIN_CONFIDENCE, DEFAULT_TOP_RESULTS,
+};
 use entrox_core::DEFAULT_MAX_EXPANDED_BYTES;
 
 #[derive(Parser)]
-#[command(bin_name = "entrox", version, about = "Transform, encrypt, and hash streamed data", color = ColorChoice::Never)]
+#[command(name = "entrox", bin_name = "entrox", version, about = "Transform, analyze, encrypt, and hash streamed data", color = ColorChoice::Never)]
 pub(super) struct Cli {
     #[command(subcommand)]
     pub(super) command: Command,
@@ -12,6 +16,10 @@ pub(super) struct Cli {
 
 #[derive(Subcommand)]
 pub(super) enum Command {
+    /// Inspect statistical signals, structure, and likely encodings without writing decoded output.
+    Analyze(AnalyzeArgs),
+    /// Automatically detect and peel Tier-1 encoding, compression, and classical layers.
+    Auto(AutoArgs),
     /// Encode raw bytes or apply a classical transform.
     Encode(CodecArgs),
     /// Decode or reverse a transform. Stdout may contain partial output on failure.
@@ -64,6 +72,87 @@ pub(super) enum Command {
     List,
     /// Describe an operation by name or alias.
     Explain { operation: String },
+    /// Display built-in manual pages in a pager without external tools.
+    Manual(ManualArgs),
+}
+
+#[derive(Args)]
+pub(super) struct AnalyzeArgs {
+    /// Read a regular file, or use '-' for stdin.
+    #[arg(short, long, default_value = "-")]
+    pub(super) input: PathBuf,
+    /// Maximum source bytes read from input.
+    #[arg(long)]
+    pub(super) max_input_bytes: Option<u64>,
+    /// Emit structured JSON analysis output on stdout.
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct AutoArgs {
+    /// Soft hint trying an eligible operation first at the root without changing scores.
+    #[arg(long, action = ArgAction::Append, value_name = "OP")]
+    pub(super) hint: Vec<String>,
+    /// Maximum decoding chain depth.
+    #[arg(long, default_value_t = DEFAULT_MAX_DEPTH)]
+    pub(super) max_depth: usize,
+    /// Beam search width per depth.
+    #[arg(long, default_value_t = DEFAULT_BEAM_WIDTH)]
+    pub(super) beam_width: usize,
+    /// Maximum node expansions evaluated before stopping.
+    #[arg(long, default_value_t = DEFAULT_MAX_NODES)]
+    pub(super) max_nodes: usize,
+    /// Minimum chain confidence required for a solved status.
+    #[arg(long, default_value_t = DEFAULT_MIN_CONFIDENCE)]
+    pub(super) min_confidence: f64,
+    /// Maximum number of ranked results to include.
+    #[arg(long, default_value_t = DEFAULT_TOP_RESULTS)]
+    pub(super) top: usize,
+    /// Restrict search to comma-separated operation IDs or aliases.
+    #[arg(long, value_delimiter = ',', value_name = "OPS")]
+    pub(super) only: Vec<String>,
+    /// Exclude comma-separated operation IDs or aliases from search.
+    #[arg(long, value_delimiter = ',', value_name = "OPS")]
+    pub(super) exclude: Vec<String>,
+    /// Worker thread count (overrides ENTROX_THREADS).
+    #[arg(short = 'j', long, value_name = "N")]
+    pub(super) threads: Option<usize>,
+    /// Memory budget for analysis buffers and parallel workers (default: 512MiB).
+    #[arg(long, default_value = "512MiB", value_name = "SIZE")]
+    pub(super) max_memory: String,
+    /// Maximum expansion multiple relative to input bytes (0 uses 4 GiB hard cap).
+    #[arg(long, default_value_t = DEFAULT_MAX_EXPANSION, value_name = "N")]
+    pub(super) max_expansion: u64,
+    /// Maximum source bytes read from input.
+    #[arg(long)]
+    pub(super) max_input_bytes: Option<u64>,
+    /// Cooperative search timeout (e.g. 3s, 500ms, 0; overrides ENTROX_TIMEOUT).
+    #[arg(long, value_name = "DURATION")]
+    pub(super) timeout: Option<String>,
+    /// Emit structured JSON schema v1 output on stdout.
+    #[arg(long)]
+    pub(super) json: bool,
+    /// Suppress diagnostic summary lines on stderr.
+    #[arg(short, long)]
+    pub(super) quiet: bool,
+    /// Show detailed scoring diagnostics on stderr.
+    #[arg(short, long, action = ArgAction::Count)]
+    pub(super) verbose: u8,
+    /// Analyze and verify without publishing decoded output files.
+    #[arg(long)]
+    pub(super) dry_run: bool,
+    #[command(flatten)]
+    pub(super) io: IoArgs,
+}
+
+#[derive(Args)]
+pub(super) struct ManualArgs {
+    /// Manual topic (e.g. entrox, auto, analyze, envelope, algorithms).
+    pub(super) topic: Option<String>,
+    /// Print directly to stdout without launching the interactive pager.
+    #[arg(long)]
+    pub(super) no_pager: bool,
 }
 
 #[derive(Args)]

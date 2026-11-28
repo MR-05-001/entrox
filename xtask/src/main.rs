@@ -1,3 +1,4 @@
+mod calibrate;
 mod docs;
 
 use std::env;
@@ -6,39 +7,96 @@ use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::process::ExitCode;
 
-const PAGE: &str = "docs/man/entrox-algorithms.7";
-const USAGE: &str = "Usage: cargo xtask docs [--check]\n\nGenerate the algorithm catalog, or check that it is up to date.";
+const CALIBRATION_PATH: &str = "docs/calibration-baseline.json";
+const USAGE: &str = concat!(
+    "Usage:\n",
+    "  cargo xtask docs [--check]\n",
+    "  cargo xtask calibrate [--check] [--write]\n\n",
+    "Generate man pages or run deterministic Tier-1 intelligence calibration."
+);
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let check = match args.as_slice() {
-        [command] if command == "docs" => false,
-        [command, flag] if command == "docs" && flag == "--check" => true,
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+
+    match args.as_slice() {
+        [cmd] if cmd == "docs" => run_docs(&root, false),
+        [cmd, flag] if cmd == "docs" && flag == "--check" => run_docs(&root, true),
+        [cmd] if cmd == "calibrate" => run_calibrate(&root, false, false),
+        [cmd, flag] if cmd == "calibrate" && flag == "--check" => run_calibrate(&root, true, false),
+        [cmd, flag] if cmd == "calibrate" && flag == "--write" => run_calibrate(&root, false, true),
         [flag] if flag == "--help" || flag == "-h" => {
             println!("{USAGE}");
-            return ExitCode::SUCCESS;
+            ExitCode::SUCCESS
         }
         _ => {
             eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
-    };
-
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(PAGE);
-    match update_document(&path, docs::render().as_bytes(), check) {
-        Ok(written) => {
-            if written {
-                println!("Generated {PAGE}");
-            } else {
-                println!("{PAGE} is up to date");
-            }
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("xtask: {error}");
-            ExitCode::FAILURE
+            ExitCode::from(2)
         }
     }
+}
+
+fn run_docs(root: &Path, check: bool) -> ExitCode {
+    for (rel_path, content) in docs::render_all() {
+        let path = root.join(&rel_path);
+        match update_document(&path, content.as_bytes(), check) {
+            Ok(true) => println!("Generated {rel_path}"),
+            Ok(false) => println!("{rel_path} is up to date"),
+            Err(error) => {
+                eprintln!("xtask: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_calibrate(root: &Path, check: bool, write: bool) -> ExitCode {
+    let report = match calibrate::run_calibration() {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("xtask calibrate: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(err) = calibrate::verify_thresholds(&report) {
+        eprintln!("xtask calibrate: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let rendered = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&report).expect("calibration serializes cleanly")
+    );
+    let baseline_path = root.join(CALIBRATION_PATH);
+    if write {
+        if let Err(err) = fs::write(&baseline_path, rendered.as_bytes()) {
+            eprintln!("xtask calibrate: failed to write {CALIBRATION_PATH}: {err}");
+            return ExitCode::FAILURE;
+        }
+        println!("Updated {CALIBRATION_PATH}");
+    } else if check {
+        match fs::read(&baseline_path) {
+            Ok(cur) if cur == rendered.as_bytes() => println!("{CALIBRATION_PATH} is up to date"),
+            Ok(_) | Err(_) => {
+                eprintln!(
+                    "xtask calibrate: {CALIBRATION_PATH} is missing or stale; run `cargo xtask calibrate --write`"
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    println!(
+        "Calibration passed: train {}/{}, eval {}/{}, random false-positive rate {:.2}% ({}/{})",
+        report.train_passed,
+        report.train_total,
+        report.eval_passed,
+        report.eval_total,
+        report.random_false_positive_rate * 100.0,
+        report.random_false_positives,
+        report.random_negatives_total
+    );
+    ExitCode::SUCCESS
 }
 
 fn update_document(path: &Path, generated: &[u8], check: bool) -> io::Result<bool> {
@@ -50,7 +108,8 @@ fn update_document(path: &Path, generated: &[u8], check: bool) -> io::Result<boo
     }
     if check {
         return Err(io::Error::other(format!(
-            "{PAGE} is missing or stale; run `cargo xtask docs`"
+            "{} is missing or stale; run `cargo xtask docs`",
+            path.display()
         )));
     }
     if let Some(directory) = path.parent() {

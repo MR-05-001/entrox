@@ -6,7 +6,11 @@ license.workspace = true
 publish = false
 
 [dependencies]
+clap = { version = "4.5", features = ["derive"] }
+clap_mangen = "0.3.4"
 entrox-core.workspace = true
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 
 [dev-dependencies]
 tempfile = "3.23"

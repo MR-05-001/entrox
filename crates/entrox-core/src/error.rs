@@ -10,6 +10,8 @@ pub enum Guardrail {
     ReverseInput,
     Base58Bytes,
     KdfLimit,
+    MemoryBudget,
+    ExpansionBudget,
 }
 
 impl fmt::Display for Guardrail {
@@ -22,6 +24,8 @@ impl fmt::Display for Guardrail {
                 "Base58 byte budget exceeded (4096 raw bytes or 5653 encoded characters maximum)"
             }
             Self::KdfLimit => "KDF resource limit exceeded",
+            Self::MemoryBudget => "analysis memory budget exceeded",
+            Self::ExpansionBudget => "analysis expansion budget exceeded",
         })
     }
 }
@@ -37,8 +41,10 @@ pub enum EntroxError {
     Io(io::Error),
     RawTerminalOutput,
     AuthenticationFailed,
+    Inconclusive(&'static str),
     CredentialsRequired,
     Guardrail(Guardrail),
+    Timeout,
     VerifyMismatch,
 }
 
@@ -48,8 +54,10 @@ impl EntroxError {
             Self::Io(_) | Self::RawTerminalOutput => 1,
             Self::Usage(_) => 2,
             Self::AuthenticationFailed => 3,
+            Self::Inconclusive(_) => 4,
             Self::CredentialsRequired => 5,
             Self::Guardrail(_) => 6,
+            Self::Timeout => 7,
             Self::VerifyMismatch => 8,
         }
     }
@@ -77,8 +85,10 @@ impl fmt::Display for EntroxError {
                 f.write_str("refusing raw output to a terminal; use --output or --force")
             }
             Self::AuthenticationFailed => f.write_str("decryption or authentication failed"),
+            Self::Inconclusive(message) => f.write_str(message),
             Self::CredentialsRequired => f.write_str("credentials required for encrypted input"),
             Self::Guardrail(guardrail) => fmt::Display::fmt(guardrail, f),
+            Self::Timeout => f.write_str("analysis timed out before reaching a solution"),
             Self::VerifyMismatch => f.write_str("digest mismatch"),
         }
     }
@@ -102,7 +112,9 @@ mod tests {
         assert_eq!(EntroxError::Usage("invalid arguments").exit_code(), 2);
         assert_eq!(EntroxError::RawTerminalOutput.exit_code(), 1);
         assert_eq!(EntroxError::AuthenticationFailed.exit_code(), 3);
+        assert_eq!(EntroxError::Inconclusive("ambiguous").exit_code(), 4);
         assert_eq!(EntroxError::CredentialsRequired.exit_code(), 5);
+        assert_eq!(EntroxError::Timeout.exit_code(), 7);
         assert_eq!(EntroxError::VerifyMismatch.exit_code(), 8);
         for (kind, expected) in [
             (io::ErrorKind::FileTooLarge, Guardrail::Decompression),
@@ -110,6 +122,8 @@ mod tests {
             (io::ErrorKind::OutOfMemory, Guardrail::ReverseInput),
             (io::ErrorKind::FileTooLarge, Guardrail::Base58Bytes),
             (io::ErrorKind::OutOfMemory, Guardrail::KdfLimit),
+            (io::ErrorKind::OutOfMemory, Guardrail::MemoryBudget),
+            (io::ErrorKind::FileTooLarge, Guardrail::ExpansionBudget),
         ] {
             let error = EntroxError::from(io::Error::new(kind, expected));
             assert_eq!(error.exit_code(), 6);

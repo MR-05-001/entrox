@@ -1,0 +1,67 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH entrox 1  "Entrox 0.1.0" "Entrox Reference"
+.SH NAME
+entrox \- Transform, analyze, encrypt, and hash streamed data
+.SH SYNOPSIS
+\fBentrox\fR [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] <\fIsubcommands\fR>
+.SH DESCRIPTION
+Transform, analyze, encrypt, and hash streamed data
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+\fB\-V\fR, \fB\-\-version\fR
+Print version
+.SH SUBCOMMANDS
+.TP
+entrox\-analyze(1)
+Inspect statistical signals, structure, and likely encodings without writing decoded output
+.TP
+entrox\-auto(1)
+Automatically detect and peel Tier\-1 encoding, compression, and classical layers
+.TP
+entrox\-encode(1)
+Encode raw bytes or apply a classical transform
+.TP
+entrox\-decode(1)
+Decode or reverse a transform. Stdout may contain partial output on failure
+.TP
+entrox\-encrypt(1)
+Encrypt bytes into an age (default) or experimental ENTX container
+.TP
+entrox\-decrypt(1)
+Decrypt an age (default) or experimental ENTX container with full verification
+.TP
+entrox\-keygen(1)
+Generate a secret key file without overwriting an existing file
+.TP
+entrox\-compress(1)
+Compress raw bytes as gzip, zlib, or raw DEFLATE
+.TP
+entrox\-decompress(1)
+Decompress gzip, zlib, or raw DEFLATE. Stdout may contain partial output on failure
+.TP
+entrox\-hash(1)
+Compute a digest or checksum over raw input bytes
+.TP
+entrox\-verify(1)
+Check a digest or checksum. A mismatch exits with code 8
+.TP
+entrox\-pipe(1)
+Run up to eight stages, ending in sha256
+.TP
+entrox\-list(1)
+List supported operations
+.TP
+entrox\-explain(1)
+Describe an operation by name or alias
+.TP
+entrox\-manual(1)
+Display built\-in manual pages in a pager without external tools
+.TP
+entrox\-help(1)
+Print this message or the help of the given subcommand(s)
+.SH VERSION
+v0.1.0

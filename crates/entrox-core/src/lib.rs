@@ -13,6 +13,7 @@ pub mod error;
 pub mod hashing;
 pub mod hex_codec;
 pub mod html_codec;
+pub mod intel;
 pub mod morse_codec;
 mod pipeline;
 pub mod registry;

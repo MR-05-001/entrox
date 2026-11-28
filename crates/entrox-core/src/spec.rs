@@ -25,7 +25,7 @@ impl Category {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SecurityLevel {
     Neutral,
     Recommended,
@@ -38,6 +38,23 @@ impl SecurityLevel {
             Self::Neutral => "neutral",
             Self::Recommended => "recommended",
             Self::Broken => "broken",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SolverTier {
+    Tier1Fast,
+    Tier2Heavy,
+    ManualOnly,
+}
+
+impl SolverTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tier1Fast => "tier1-fast",
+            Self::Tier2Heavy => "tier2-heavy",
+            Self::ManualOnly => "manual-only",
         }
     }
 }
@@ -60,6 +77,9 @@ pub struct OperationSpec {
     pub id: &'static str,
     pub aliases: &'static [&'static str],
     pub category: Category,
+    pub solver_tier: SolverTier,
+    pub weak_layer: bool,
+    pub search_space_bits: f64,
     pub summary: &'static str,
     pub description: &'static str,
     pub directions: &'static [DirectionSpec],
