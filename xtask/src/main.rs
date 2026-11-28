@@ -76,8 +76,10 @@ fn run_calibrate(root: &Path, check: bool, write: bool) -> ExitCode {
         }
         println!("Updated {CALIBRATION_PATH}");
     } else if check {
-        match fs::read(&baseline_path) {
-            Ok(cur) if cur == rendered.as_bytes() => println!("{CALIBRATION_PATH} is up to date"),
+        match fs::read_to_string(&baseline_path) {
+            Ok(cur) if cur.replace("\r\n", "\n") == rendered => {
+                println!("{CALIBRATION_PATH} is up to date")
+            }
             Ok(_) | Err(_) => {
                 eprintln!(
                     "xtask calibrate: {CALIBRATION_PATH} is missing or stale; run `cargo xtask calibrate --write`"
