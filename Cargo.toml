@@ -1,0 +1,12 @@
+[workspace]
+members = ["crates/entrox-core", "crates/entrox-cli", "xtask"]
+default-members = ["crates/entrox-core", "crates/entrox-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+entrox-core = { path = "crates/entrox-core", version = "0.1.0" }

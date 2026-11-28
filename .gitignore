@@ -1,0 +1,24 @@
+# Build & target artifacts
+/target/
+
+# Local planning & work logs (never upload)
+/ENTROX_PLAN.md
+/ENTROX_WORK_LOG.txt
+*.log
+
+# Fuzz runtime outputs
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# OS / editor / temporary artifacts
+/Microsoft/
+.DS_Store
+Thumbs.db
+*.tmp
+*.swp
+*~

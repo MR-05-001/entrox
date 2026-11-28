@@ -1,0 +1,66 @@
+name: Fuzz
+
+on:
+  push:
+    paths:
+      - 'crates/entrox-core/src/crypto/**'
+      - 'fuzz/**'
+      - '.github/workflows/fuzz.yml'
+  pull_request:
+    paths:
+      - 'crates/entrox-core/src/crypto/**'
+      - 'fuzz/**'
+      - '.github/workflows/fuzz.yml'
+  schedule:
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: 'Seconds to run entx_decrypt (use 3600 for 1-hour Phase 0.1b ENTX gate)'
+        required: false
+        default: '3600'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  crypto-fuzz:
+    name: ENTX & age fuzzing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install nightly Rust for cargo-fuzz
+        run: rustup toolchain install nightly --profile minimal --component llvm-tools-preview
+      - name: Install cargo-fuzz
+        run: cargo install --locked cargo-fuzz
+      - name: Build fuzz targets
+        run: cargo +nightly fuzz build
+      - name: Run entx_decrypt fuzzing
+        env:
+          INPUT_DURATION: ${{ inputs.duration }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$EVENT_NAME" = "schedule" ]; then
+            secs="${INPUT_DURATION:-3600}"
+          else
+            secs=60
+          fi
+          case "$secs" in
+            ''|*[!0-9]*)
+              echo "invalid fuzz duration: $secs" >&2
+              exit 2
+              ;;
+          esac
+          mkdir -p fuzz/corpus/entx_decrypt
+          cargo +nightly fuzz run entx_decrypt fuzz/corpus/entx_decrypt -- -max_total_time="$secs" -max_len=131072
+      - name: Run age_decrypt fuzz smoke
+        run: |
+          mkdir -p fuzz/corpus/age_decrypt
+          cargo +nightly fuzz run age_decrypt fuzz/corpus/age_decrypt -- -max_total_time=60 -max_len=131072

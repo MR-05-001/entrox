@@ -1,0 +1,66 @@
+#[derive(Clone, Copy)]
+pub enum Category {
+    Encoding,
+    Classical,
+    Envelope,
+    SymmetricCrypto,
+    AsymmetricCrypto,
+    Compression,
+    Hash,
+    Checksum,
+}
+
+impl Category {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Encoding => "encoding",
+            Self::Classical => "classical",
+            Self::Envelope => "envelope",
+            Self::SymmetricCrypto => "symmetric-crypto",
+            Self::AsymmetricCrypto => "asymmetric-crypto",
+            Self::Compression => "compression",
+            Self::Hash => "hash",
+            Self::Checksum => "checksum",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum SecurityLevel {
+    Neutral,
+    Recommended,
+    Broken,
+}
+
+impl SecurityLevel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Neutral => "neutral",
+            Self::Recommended => "recommended",
+            Self::Broken => "broken",
+        }
+    }
+}
+
+pub struct RecipeSpec {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+}
+
+pub struct DirectionSpec {
+    pub name: &'static str,
+    pub recipe: Option<RecipeSpec>,
+    pub input: &'static str,
+    pub output: &'static str,
+    pub streamable: bool,
+    pub security: SecurityLevel,
+}
+
+pub struct OperationSpec {
+    pub id: &'static str,
+    pub aliases: &'static [&'static str],
+    pub category: Category,
+    pub summary: &'static str,
+    pub description: &'static str,
+    pub directions: &'static [DirectionSpec],
+}

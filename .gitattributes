@@ -1,0 +1,2 @@
+docs/man/* text eol=lf
+crates/entrox-core/tests/fixtures/age_testkit/* -text

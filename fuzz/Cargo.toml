@@ -1,0 +1,28 @@
+[package]
+name = "entrox-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+entrox-core = { path = "../crates/entrox-core" }
+
+[[bin]]
+name = "entx_decrypt"
+path = "fuzz_targets/entx_decrypt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "age_decrypt"
+path = "fuzz_targets/age_decrypt.rs"
+test = false
+doc = false
+bench = false
