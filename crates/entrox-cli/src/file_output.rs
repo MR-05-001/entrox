@@ -1,4 +1,4 @@
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::io::{self, ErrorKind};
 #[cfg(windows)]
 use std::path::Component;
@@ -95,19 +95,6 @@ pub(super) fn invalid_destination() -> io::Error {
         ErrorKind::InvalidInput,
         "output must be a distinct regular file in an ordinary directory",
     )
-}
-
-#[cfg(windows)]
-pub(super) fn is_link(metadata: &Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-#[cfg(not(windows))]
-pub(super) fn is_link(metadata: &Metadata) -> bool {
-    metadata.file_type().is_symlink()
 }
 
 #[cfg(test)]

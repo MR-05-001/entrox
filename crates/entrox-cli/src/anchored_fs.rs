@@ -236,6 +236,7 @@ fn publish_rel(
 #[cfg(unix)]
 fn open_unix_parent_dir(parent: &Path) -> io::Result<std::os::fd::OwnedFd> {
     use rustix::fs::{self, Mode, OFlags};
+    use rustix::io::Errno;
 
     let root = fs::open(
         "/",
@@ -258,7 +259,14 @@ fn open_unix_parent_dir(parent: &Path) -> io::Result<std::os::fd::OwnedFd> {
                     name,
                     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                     Mode::empty(),
-                )?;
+                )
+                .map_err(|err| {
+                    if matches!(err, Errno::LOOP | Errno::MLINK | Errno::NOTDIR) {
+                        invalid_destination()
+                    } else {
+                        io::Error::from(err)
+                    }
+                })?;
                 stack.push(next);
             }
             Component::Prefix(_) => return Err(invalid_destination()),
@@ -310,9 +318,10 @@ fn commit_unix_noreplace(
 #[cfg(windows)]
 mod windows_io {
     use std::ffi::OsStr;
-    use std::fs::File;
+    use std::fs::{File, Metadata};
     use std::io::{self, ErrorKind};
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
     use std::path::{Component, Path, Prefix};
 
@@ -337,7 +346,12 @@ mod windows_io {
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
     use super::{next_stage_name, PublishPolicy};
-    use crate::file_output::{invalid_destination, is_link};
+    use crate::file_output::invalid_destination;
+
+    fn is_link(metadata: &Metadata) -> bool {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
 
     struct StageGuard {
         file: Option<File>,
