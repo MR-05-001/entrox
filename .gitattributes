@@ -1,3 +1,4 @@
 docs/man/* text eol=lf
 docs/calibration-baseline.json text eol=lf
 crates/entrox-core/tests/fixtures/age_testkit/* -text
+fuzz/seeds/** -text

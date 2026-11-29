@@ -1,10 +1,12 @@
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 
+use crate::formats::inspect_pem;
+use crate::intel::sampler::PREFIX_SAMPLE_BYTES;
 use crate::intel::{DetectedFormat, EncryptedKind};
 
 /// English unigram letter frequencies (A..Z) summed to 1.0.
-const EN_UNIGRAMS: [f64; 26] = [
+pub const EN_UNIGRAMS: [f64; 26] = [
     0.08167, 0.01492, 0.02782, 0.04253, 0.12702, 0.02228, 0.02015, 0.06094, 0.06966, 0.00153,
     0.00772, 0.04025, 0.02406, 0.06749, 0.07507, 0.01929, 0.00095, 0.05987, 0.06327, 0.09056,
     0.02758, 0.00978, 0.02360, 0.00150, 0.01974, 0.00074,
@@ -421,14 +423,16 @@ fn detect_encoded_blob(data: &[u8], alphabet: AlphabetClass, whitespace_ratio: f
                     .iter()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b',' | b'-' | b'_'))
         }
-        AlphabetClass::UrlEncoded | AlphabetClass::HtmlEntities => false,
-        AlphabetClass::Empty
-        | AlphabetClass::PrintableAscii
-        | AlphabetClass::Utf8Text
-        | AlphabetClass::BinaryBytes => {
-            // Long continuous spaceless base64/hex tokens.
+        AlphabetClass::UrlEncoded | AlphabetClass::HtmlEntities | AlphabetClass::Utf8Text => false,
+        AlphabetClass::Empty | AlphabetClass::PrintableAscii | AlphabetClass::BinaryBytes => {
+            // Long continuous spaceless Base64/hex tokens.
             let longest_token = data
                 .split(|b| b.is_ascii_whitespace())
+                .filter(|tok| {
+                    tok.iter().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+                    })
+                })
                 .map(<[u8]>::len)
                 .max()
                 .unwrap_or(0);
@@ -524,6 +528,7 @@ pub fn has_html_entity(data: &[u8]) -> bool {
 
 pub fn detect_format(prefix: &[u8], tail: Option<&[u8]>, complete: bool) -> DetectedFormat {
     let mut fmt = DetectedFormat::default();
+    let can_parse = complete && prefix.len() <= PREFIX_SAMPLE_BYTES;
 
     // Supported authenticated containers (exit 5 when encountered without credentials).
     if prefix.starts_with(b"ENTX\x01")
@@ -556,6 +561,11 @@ pub fn detect_format(prefix: &[u8], tail: Option<&[u8]>, complete: bool) -> Dete
         fmt.encrypted = Some(EncryptedKind::Age);
         return fmt;
     }
+    if can_parse && crate::crypto::fernet::looks_like_fernet_token(prefix) {
+        fmt.magic = Some("Fernet authenticated symmetric token".to_owned());
+        fmt.encrypted = Some(EncryptedKind::Fernet);
+        return fmt;
+    }
 
     // Unsupported encrypted / proprietary containers.
     if prefix.starts_with(b"Salted__") && prefix.len() >= 16 {
@@ -578,13 +588,15 @@ pub fn detect_format(prefix: &[u8], tail: Option<&[u8]>, complete: bool) -> Dete
         fmt.unsupported_container = Some("luks");
         return fmt;
     }
+    if can_parse && is_valid_jwe_compact(prefix) {
+        fmt.magic = Some("JWE compact encrypted token".to_owned());
+        fmt.unsupported_container = Some("jwe");
+        return fmt;
+    }
 
     // Exact magic + structural checks for terminal binary formats.
     if prefix.starts_with(b"\x89PNG\r\n\x1a\n") {
-        let has_iend = tail
-            .unwrap_or(prefix)
-            .windows(12)
-            .any(|w| w[4..8] == *b"IEND");
+        let has_iend = tail.unwrap_or(prefix).ends_with(b"\0\0\0\0IEND\xaeB`\x82");
         if complete && !has_iend {
             fmt.magic = Some("PNG image header (incomplete)".to_owned());
         } else {
@@ -606,7 +618,7 @@ pub fn detect_format(prefix: &[u8], tail: Option<&[u8]>, complete: bool) -> Dete
     // Structured text detection before generic infer magic (so XML/PEM get structured classification cleanly).
     if let Ok(text) = std::str::from_utf8(prefix) {
         let trimmed = text.trim();
-        if !trimmed.is_empty() && complete {
+        if !trimmed.is_empty() && can_parse {
             if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
                 || (trimmed.starts_with('[') && trimmed.ends_with(']')))
                 && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
@@ -620,14 +632,17 @@ pub fn detect_format(prefix: &[u8], tail: Option<&[u8]>, complete: bool) -> Dete
                 fmt.mime = Some("application/jwt");
                 return fmt;
             }
-            if trimmed.starts_with("<?xml")
-                || (trimmed.starts_with('<') && trimmed.ends_with('>') && trimmed.contains("</"))
-            {
+            let xml = text.strip_prefix('\u{feff}').unwrap_or(text);
+            if xml.trim_start_matches(is_xml_space).starts_with('<') && is_simple_xml(xml) {
                 fmt.structured = Some("xml");
                 fmt.mime = Some("application/xml");
                 return fmt;
             }
-            if trimmed.starts_with("-----BEGIN ") && trimmed.contains("-----END ") {
+            if trimmed.starts_with("-----BEGIN ")
+                && inspect_pem(trimmed.as_bytes())
+                    .iter()
+                    .any(|pem| pem.base64_valid && pem.decoded_bytes > 0)
+            {
                 fmt.structured = Some("pem");
                 return fmt;
             }
@@ -635,12 +650,75 @@ pub fn detect_format(prefix: &[u8], tail: Option<&[u8]>, complete: bool) -> Dete
     }
 
     if let Some(kind) = infer::get(prefix) {
-        fmt.magic = Some(kind.mime_type().to_owned());
+        if !matches!(kind.mime_type(), "application/xml" | "text/xml") {
+            fmt.magic = Some(kind.mime_type().to_owned());
+        }
         fmt.mime = Some(kind.mime_type());
         return fmt;
     }
 
     fmt
+}
+
+// Recognize an attribute-free XML subset for which balanced tags give structural evidence.
+fn is_simple_xml(mut remaining: &str) -> bool {
+    for declaration in [r#"<?xml version="1.0"?>"#, "<?xml version='1.0'?>"] {
+        if let Some(rest) = remaining.strip_prefix(declaration) {
+            remaining = rest;
+            break;
+        }
+    }
+    if remaining.contains('&')
+        || remaining.contains("]]>")
+        || remaining
+            .chars()
+            .any(|ch| ch < '\u{20}' && !is_xml_space(ch) || matches!(ch, '\u{fffe}' | '\u{ffff}'))
+    {
+        return false;
+    }
+    let mut open = Vec::new();
+    let mut root = false;
+    while let Some((text, next)) = remaining.split_once('<') {
+        if open.is_empty() && !text.chars().all(is_xml_space) {
+            return false;
+        }
+        let Some((tag, rest)) = next.split_once('>') else {
+            return false;
+        };
+        remaining = rest;
+        if let Some(end) = tag.strip_prefix('/') {
+            if open.pop() != Some(end.trim_end_matches(is_xml_space)) {
+                return false;
+            }
+            continue;
+        }
+        let (name, self_closing) = tag
+            .strip_suffix('/')
+            .map_or((tag, false), |name| (name, true));
+        let name = name.trim_end_matches(is_xml_space);
+        let mut chars = name.bytes();
+        if !chars
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b':'))
+            || !chars.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-' | b'.'))
+        {
+            return false;
+        }
+        if open.is_empty() && std::mem::replace(&mut root, true) {
+            return false;
+        }
+        if !self_closing {
+            if open.len() == 64 {
+                return false;
+            }
+            open.push(name);
+        }
+    }
+    root && open.is_empty() && remaining.chars().all(is_xml_space)
+}
+
+fn is_xml_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r')
 }
 
 /// Returns true for C0/DEL/C1 controls (except `\n`, `\r`, `\t`) or invisible BiDi/line-separator controls.
@@ -673,4 +751,24 @@ fn is_valid_jwt(text: &str) -> bool {
             .map(|v| v.is_object())
             .unwrap_or(false)
         && URL_SAFE_NO_PAD.decode(parts[2]).is_ok()
+}
+
+fn is_valid_jwe_compact(prefix: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(prefix) else {
+        return false;
+    };
+    let trimmed = text.trim();
+    let parts: Vec<_> = trimmed.split('.').collect();
+    if parts.len() != 5 || parts[0].is_empty() || parts[2].is_empty() || parts[3].is_empty() {
+        return false;
+    }
+    let Ok(hdr) = URL_SAFE_NO_PAD.decode(parts[0]) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&hdr) else {
+        return false;
+    };
+    val.as_object()
+        .is_some_and(|obj| obj.contains_key("enc") && obj.contains_key("alg"))
+        && parts[1..].iter().all(|p| URL_SAFE_NO_PAD.decode(p).is_ok())
 }

@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::fmt;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, BufReader, ErrorKind, Read, Write};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -151,7 +151,7 @@ enum ReaderMode {
 
 /// Auto-detecting binary-or-armored reader wrapper.
 pub struct ArmorReader<R> {
-    inner: RetryReader<R>,
+    inner: BufReader<RetryReader<R>>,
     spec: ArmorSpec,
     mode: ReaderMode,
     pending: Zeroizing<Vec<u8>>,
@@ -163,7 +163,7 @@ pub struct ArmorReader<R> {
 impl<R: Read> ArmorReader<R> {
     pub fn new(inner: R, spec: ArmorSpec) -> Self {
         Self {
-            inner: RetryReader(inner),
+            inner: BufReader::new(RetryReader(inner)),
             spec,
             mode: ReaderMode::Detecting,
             pending: Zeroizing::new(Vec::new()),

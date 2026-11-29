@@ -4,13 +4,13 @@
 .SH NAME
 entrox\-keygen \- Generate a secret key file without overwriting an existing file
 .SH SYNOPSIS
-\fBentrox keygen\fR [\fB\-a\fR|\fB\-\-algo\fR] [\fB\-\-curve\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-o\fR|\fB\-\-output\fR> 
+\fBentrox keygen\fR [\fB\-a\fR|\fB\-\-algo\fR] [\fB\-\-curve\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-o\fR|\fB\-\-output\fR>
 .SH DESCRIPTION
 Generate a secret key file without overwriting an existing file
 .SH OPTIONS
 .TP
 \fB\-a\fR, \fB\-\-algo\fR \fI<ALGO>\fR [default: age]
-Key type: age (default X25519 keypair) or raw (32\-byte key hex for ENTX)
+Key type: age (default X25519 keypair), fernet (URL\-safe Base64 key), or raw (32\-byte key hex for ENTX)
 .TP
 \fB\-\-curve\fR \fI<CURVE>\fR [default: x25519]
 Asymmetric curve selection (x25519)

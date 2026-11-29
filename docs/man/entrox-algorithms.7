@@ -6,6 +6,18 @@ entrox\-algorithms \- supported Entrox operations
 This catalog lists registered operations and each supported direction.
 Only directions with a recipe spelling are supported by the pipe command.
 .SH OPERATIONS
+.SS "affine"
+Apply an affine letter cipher mod 26.
+.PP
+Requires \-p key=A,B where A is coprime to 26 and B is 0 to 25. Preserves case and nonletters. Not secure encryption.
+.PP
+Category: classical.
+.TP
+.B "encode"
+bytes to bytes; streaming; security: neutral.
+.TP
+.B "decode"
+bytes to bytes; streaming; security: neutral.
 .SS "age"
 Encrypt or decrypt age\-encryption.org/v1 authenticated files.
 .PP
@@ -130,6 +142,18 @@ bytes to Base64url text; streaming; security: neutral.
 .TP
 .B "decode"
 Base64url text to bytes; streaming; security: neutral.
+.SS "beaufort"
+Apply the self\-inverse Beaufort polyalphabetic letter cipher.
+.PP
+Requires \-p key=LETTERS (1 to 256 ASCII letters). Advances only on ASCII letters and preserves nonletters. Not secure encryption.
+.PP
+Category: classical.
+.TP
+.B "encode"
+bytes to bytes; streaming; security: neutral.
+.TP
+.B "decode"
+bytes to bytes; streaming; security: neutral.
 .SS "binary"
 Encode or decode groups of eight binary digits.
 .PP
@@ -144,6 +168,20 @@ bytes to binary text; streaming; security: neutral.
 .TP
 .B "decode"
 binary text to bytes; streaming; security: neutral.
+.SS "bitrotate"
+Rotate bits within every byte.
+.PP
+Requires \-p bits=N (1 to 7). Encode rotates left; decode rotates right. Not secure encryption.
+.PP
+Category: classical.
+.br
+Aliases: rol, ror.
+.TP
+.B "encode"
+bytes to bytes; streaming; security: neutral.
+.TP
+.B "decode"
+bytes to bytes; streaming; security: neutral.
 .SS "blake3"
 Compute or verify a 256\-bit BLAKE3 digest.
 .PP
@@ -222,6 +260,18 @@ bytes to ENTX ciphertext; streaming; security: recommended.
 .TP
 .B "decrypt"
 ENTX ciphertext to bytes; streaming; security: recommended.
+.SS "fernet"
+Encrypt or decrypt HMAC\-SHA256 authenticated Fernet tokens (AES\-128\-CBC).
+.PP
+Supports standard 44\-char URL\-safe Base64 or 64\-char hex keys. Decryption verifies HMAC\-SHA256 in constant time before releasing plaintext. Named sensitive outputs never overwrite.
+.PP
+Category: envelope.
+.TP
+.B "encrypt"
+bytes to Fernet token; non\-streaming; security: recommended.
+.TP
+.B "decrypt"
+Fernet token to bytes; non\-streaming; security: recommended.
 .SS "gzip"
 Compress or decompress gzip streams.
 .PP
@@ -290,6 +340,34 @@ ASCII text to Morse text; streaming; security: neutral.
 .TP
 .B "decode"
 Morse text to ASCII text; streaming; security: neutral.
+.SS "railfence"
+Transpose bytes along a zig\-zag rail fence.
+.PP
+Requires \-p rails=N (2 to 64). Accepts up to 16 MiB and waits for EOF before writing. Not secure encryption.
+.PP
+Category: classical.
+.br
+Aliases: rail\-fence.
+.TP
+.B "encode"
+bytes to bytes; non\-streaming; security: neutral.
+.TP
+.B "decode"
+bytes to bytes; non\-streaming; security: neutral.
+.SS "repeating\-xor"
+XOR each byte with a repeating multi\-byte key.
+.PP
+Requires \-p key=TEXT (or hex:HEXBYTES / 0xHEXBYTES, 1 to 256 bytes). Both directions apply the same cyclic key. Not secure encryption.
+.PP
+Category: classical.
+.br
+Aliases: rxor, xor\-key.
+.TP
+.B "encode"
+bytes to bytes; streaming; security: neutral.
+.TP
+.B "decode"
+bytes to bytes; streaming; security: neutral.
 .SS "reverse"
 Reverse the entire byte sequence.
 .PP
@@ -376,6 +454,20 @@ bytes to hex digest; streaming; security: recommended.
 .TP
 .B "verify"
 bytes and expected digest to match status; streaming; security: recommended.
+.SS "substitution"
+Substitute ASCII letters using a 26\-letter alphabet permutation.
+.PP
+Requires \-p key=26_UNIQUE_LETTERS. Preserves case and nonletters. Not secure encryption.
+.PP
+Category: classical.
+.br
+Aliases: mono, sub.
+.TP
+.B "encode"
+bytes to bytes; streaming; security: neutral.
+.TP
+.B "decode"
+bytes to bytes; streaming; security: neutral.
 .SS "url"
 Encode URI components or decode percent escapes.
 .PP
@@ -460,6 +552,20 @@ bytes to UTF\-8 text; streaming; security: neutral.
 .TP
 .B "decode"
 UTF\-8 text to bytes; streaming; security: neutral.
+.SS "vigenere"
+Shift ASCII letters cyclically using an alphabetic keyword.
+.PP
+Requires \-p key=LETTERS (1 to 256 ASCII letters). Advances only on ASCII letters and preserves case and nonletters. Not secure encryption.
+.PP
+Category: classical.
+.br
+Aliases: vig.
+.TP
+.B "encode"
+bytes to bytes; streaming; security: neutral.
+.TP
+.B "decode"
+bytes to bytes; streaming; security: neutral.
 .SS "xor"
 XOR each byte with an explicit single\-byte value.
 .PP

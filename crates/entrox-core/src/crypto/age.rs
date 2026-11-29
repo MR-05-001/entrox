@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{self, ErrorKind, Read, Write};
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,9 @@ const MAX_HEADER_BYTES: usize = 1024 * 1024;
 const MAX_HEADER_LINES: usize = 4096;
 const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_IDENTITIES_BYTES: usize = 16 * 1024 * 1024;
+// Two lines per X25519 stanza, with four lines reserved for magic, GREASE, and MAC.
+const MAX_RECIPIENTS: usize = (MAX_HEADER_LINES - 4) / 2;
+const MAX_X25519_ATTEMPTS: usize = 8192;
 
 #[derive(Clone)]
 pub struct AgeIdentity(Zeroizing<[u8; 32]>);
@@ -100,19 +104,17 @@ impl AgeRecipient {
 /// Parse an `age` identity file (`AGE-SECRET-KEY-1...`, ignoring empty lines and `#` comments).
 pub fn parse_identities_reader(mut input: impl Read) -> Result<Vec<AgeIdentity>, EntroxError> {
     let mut raw = Zeroizing::new(Vec::new());
-    let mut chunk = [0u8; 4096];
+    let mut chunk = Zeroizing::new([0u8; 4096]);
     loop {
-        let n = read_chunk(&mut input, &mut chunk)?;
+        let n = read_chunk(&mut input, &mut *chunk)?;
         if n == 0 {
             break;
         }
         if raw.len().saturating_add(n) > MAX_IDENTITIES_BYTES {
-            chunk.zeroize();
             return Err(EntroxError::Usage("identity file exceeds 16 MiB limit"));
         }
         raw.extend_from_slice(&chunk[..n]);
     }
-    chunk.zeroize();
 
     let text = std::str::from_utf8(&raw)
         .map_err(|_| EntroxError::Usage("identity file must be valid UTF-8"))?;
@@ -163,8 +165,9 @@ pub fn validate_scrypt_limits(
     max_memory_bytes: u64,
     allow_expensive_kdf: bool,
 ) -> Result<(), EntroxError> {
-    let req_bytes =
-        scrypt_memory_bytes(log_n).ok_or(EntroxError::Guardrail(Guardrail::KdfLimit))?;
+    let req_bytes = scrypt_memory_bytes(log_n)
+        .and_then(|bytes| bytes.checked_add(2 * 1024))
+        .ok_or(EntroxError::Guardrail(Guardrail::KdfLimit))?;
     if req_bytes > max_memory_bytes {
         return Err(EntroxError::Guardrail(Guardrail::KdfLimit));
     }
@@ -207,6 +210,11 @@ pub fn encrypt_stream_with_limits(
         AgeEncryptCredential::Recipients(recipients) => {
             if recipients.is_empty() {
                 return Err(EntroxError::Usage("no age recipients supplied"));
+            }
+            if recipients.len() > MAX_RECIPIENTS {
+                return Err(EntroxError::Usage(
+                    "too many age recipients for the header limit",
+                ));
             }
             for recipient in recipients {
                 stanzas.push(wrap_x25519(recipient, &file_key)?);
@@ -286,6 +294,30 @@ impl<R: Read> ParsedAgeStream<R> {
 
     pub fn is_scrypt(&self) -> bool {
         self.header.is_scrypt()
+    }
+
+    pub(crate) fn stanza_metadata(&self) -> impl Iterator<Item = (&str, &[String], usize)> {
+        self.header.stanzas.iter().map(|stanza| {
+            (
+                stanza.tag.as_str(),
+                stanza.args.as_slice(),
+                (stanza.body.len() * 4).div_ceil(3),
+            )
+        })
+    }
+
+    pub(crate) fn has_supported_stanza(&self) -> bool {
+        if self.is_scrypt() {
+            return parse_scrypt_stanza(&self.header.stanzas[0])
+                .is_ok_and(|(_, log_n)| validate_scrypt_limits(log_n, u64::MAX, true).is_ok());
+        }
+        let mut native = self
+            .header
+            .stanzas
+            .iter()
+            .filter(|stanza| stanza.tag == X25519_TAG)
+            .peekable();
+        native.peek().is_some() && native.all(|stanza| parse_x25519_stanza(stanza).is_ok())
     }
 
     pub fn decrypt_into(
@@ -727,8 +759,19 @@ fn unwrap_x25519_stanzas(
     stanzas: &[Stanza],
     identities: &[AgeIdentity],
 ) -> Result<Zeroizing<[u8; FILE_KEY_BYTES]>, EntroxError> {
-    unwrap_x25519_stanzas_classified(stanzas, identities)
-        .map_err(|_| EntroxError::AuthenticationFailed)
+    unwrap_x25519_stanzas_classified(stanzas, identities).map_err(|error| match error {
+        AgeFailureKind::KdfLimit => EntroxError::Guardrail(Guardrail::KdfLimit),
+        _ => EntroxError::AuthenticationFailed,
+    })
+}
+
+fn parse_x25519_stanza(stanza: &Stanza) -> Result<([u8; 32], &[u8]), AgeFailureKind> {
+    if stanza.args.len() != 1 || stanza.body.len() != FILE_KEY_BYTES + 16 {
+        return Err(AgeFailureKind::Header);
+    }
+    let epk =
+        decode_b64_nopad_exact::<32>(stanza.args[0].as_bytes()).ok_or(AgeFailureKind::Header)?;
+    Ok((epk, &stanza.body))
 }
 
 fn unwrap_x25519_stanzas_classified(
@@ -739,24 +782,32 @@ fn unwrap_x25519_stanzas_classified(
         return Err(AgeFailureKind::NoMatch);
     }
     let mut parsed = Vec::new();
+    let mut unique_stanzas = HashSet::new();
     for stanza in stanzas {
         if stanza.tag != X25519_TAG {
             continue;
         }
-        if stanza.args.len() != 1 || stanza.body.len() != FILE_KEY_BYTES + 16 {
-            return Err(AgeFailureKind::Header);
+        let (epk, body) = parse_x25519_stanza(stanza)?;
+        if unique_stanzas.insert((epk, body)) {
+            parsed.push((PublicKey::from(epk), body));
         }
-        let Some(epk_bytes) = decode_b64_nopad_exact::<32>(stanza.args[0].as_bytes()) else {
-            return Err(AgeFailureKind::Header);
-        };
-        let epk = PublicKey::from(epk_bytes);
-        parsed.push((epk, &stanza.body));
     }
-
+    if parsed.is_empty() {
+        return Err(AgeFailureKind::NoMatch);
+    }
+    let mut unique_identities = HashSet::new();
+    let mut attempts = 0;
     for identity in identities {
+        if !unique_identities.insert(&*identity.0) {
+            continue;
+        }
         let sk = StaticSecret::from(*identity.0);
         let pk = PublicKey::from(&sk);
         for &(epk, body) in &parsed {
+            if attempts == MAX_X25519_ATTEMPTS {
+                return Err(AgeFailureKind::KdfLimit);
+            }
+            attempts += 1;
             let shared = sk.diffie_hellman(&epk);
             if !shared.was_contributory() {
                 return Err(AgeFailureKind::Header);
@@ -768,8 +819,8 @@ fn unwrap_x25519_stanzas_classified(
             Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes())
                 .expand(X25519_KEY_LABEL, &mut *enc_key)
                 .expect("32 bytes");
-            if let Ok(mut pt) = ChaCha20Poly1305::new((&*enc_key).into())
-                .decrypt(&[0u8; 12].into(), body.as_slice())
+            if let Ok(mut pt) =
+                ChaCha20Poly1305::new((&*enc_key).into()).decrypt(&[0u8; 12].into(), body)
             {
                 if pt.len() == FILE_KEY_BYTES {
                     let mut fk = Zeroizing::new([0u8; FILE_KEY_BYTES]);
@@ -854,11 +905,12 @@ fn unwrap_scrypt_stanza(
     Ok(fk)
 }
 
+/// Size of the scrypt ROMix table. The memory guardrail also counts both scratch blocks.
 pub fn scrypt_memory_bytes(log_n: u8) -> Option<u64> {
     if log_n >= 64 {
         return None;
     }
-    // age scrypt uses r=8, p=1 -> 128 * 8 * (2^log_n + 1) ≈ 1024 * 2^log_n bytes.
+    // Age uses r=8, so each of the 2^log_n ROMix blocks is 1024 bytes.
     1024u64.checked_mul(1u64.checked_shl(u32::from(log_n))?)
 }
 
@@ -943,4 +995,31 @@ fn parse_canonical_decimal_u8(text: &str) -> Option<u8> {
         return None;
     }
     text.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recipient_header_limit_is_checked_before_output() {
+        let recipient = AgeIdentity::from_seed_bytes([0x42; 32]).to_recipient();
+        let credential = AgeEncryptCredential::Recipients(vec![recipient; MAX_RECIPIENTS + 1]);
+        let mut output = Vec::new();
+        assert!(matches!(
+            encrypt_stream(&credential, false, &b""[..], &mut output),
+            Err(EntroxError::Usage(_))
+        ));
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn scrypt_budget_counts_scratch_buffers() {
+        let romix_table = scrypt_memory_bytes(10).unwrap();
+        assert!(matches!(
+            validate_scrypt_limits(10, romix_table + 2047, false),
+            Err(EntroxError::Guardrail(Guardrail::KdfLimit))
+        ));
+        validate_scrypt_limits(10, romix_table + 2048, false).unwrap();
+    }
 }

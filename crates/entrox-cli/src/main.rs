@@ -1,8 +1,10 @@
 mod anchored_fs;
 mod cli;
 mod command_io;
+mod diag_cmd;
 mod file_output;
 mod hardening;
+mod inspect_cmd;
 mod key_input;
 mod manual;
 mod output;
@@ -27,15 +29,19 @@ use entrox_core::crypto::{
         DEFAULT_ARGON2_ITERATIONS, DEFAULT_ARGON2_MEM_KIB, DEFAULT_ARGON2_PARALLELISM,
         DEFAULT_PBKDF2_ITERATIONS, DEFAULT_SCRYPT_LOG_N, DEFAULT_SCRYPT_P, DEFAULT_SCRYPT_R,
     },
-    parse_byte_size, Envelope,
+    fernet, parse_byte_size, Envelope,
 };
 use entrox_core::error::Guardrail;
+use entrox_core::intel::langs::is_supported_lang_code;
 use entrox_core::intel::sampler::SampledInput;
+use entrox_core::intel::scanner::{scan_sampled_and_peel, ScanReport};
 use entrox_core::intel::solver::{
-    analyze_sampled, auto_direction, solve_auto, validate_auto_options, AutoOutcome,
-    AutoResultEntry, SolverOptions,
+    analyze_sampled_with_langs, auto_direction, solve_auto_with_ledger, validate_auto_options,
+    AutoOutcome, AutoResultEntry, SolverOptions,
 };
-use entrox_core::intel::{AnalysisStatus, BudgetSnapshot, CalibratedConfig, OutputKind};
+use entrox_core::intel::{
+    AnalysisStatus, BudgetLedger, BudgetSnapshot, CalibratedConfig, OutputKind,
+};
 use entrox_core::registry::Operation;
 use entrox_core::spec::SolverTier;
 use entrox_core::{
@@ -80,6 +86,9 @@ fn execute(command: Command) -> Result<ExitCode, EntroxError> {
     match command {
         Command::Analyze(args) => run_analyze(&args),
         Command::Auto(args) => run_auto(args),
+        Command::Inspect(ref args) => inspect_cmd::run_inspect(args).map(|()| ExitCode::SUCCESS),
+        Command::Doctor(ref args) => diag_cmd::run_doctor(args).map(|()| ExitCode::SUCCESS),
+        Command::Bench(ref args) => diag_cmd::run_bench(args).map(|()| ExitCode::SUCCESS),
         Command::Encode(args) => run_codec(&args, Direction::Encode).map(|()| ExitCode::SUCCESS),
         Command::Decode(args) => run_codec(&args, Direction::Decode).map(|()| ExitCode::SUCCESS),
         Command::Encrypt(args) => run_encrypt(args).map(|()| ExitCode::SUCCESS),
@@ -143,6 +152,7 @@ fn run_keygen(args: KeygenArgs) -> Result<(), EntroxError> {
 
     match args.algo.as_str() {
         "age" | "x25519" => {
+            let mut stdout = command_io::stdout()?.lock();
             let identity = AgeIdentity::generate()?;
             let pubkey = identity.to_recipient().encode();
             let secret_line = identity.to_secret_string();
@@ -151,9 +161,23 @@ fn run_keygen(args: KeygenArgs) -> Result<(), EntroxError> {
             sensitive_output::publish_sensitive_new(&args.output, |file| {
                 file.write_all(content.as_bytes())
             })?;
-            let mut stdout = command_io::stdout()?.lock();
-            writeln!(stdout, "Public key: {pubkey}")?;
-            stdout.flush()?;
+            if writeln!(stdout, "Public key: {pubkey}")
+                .and_then(|()| stdout.flush())
+                .is_err()
+            {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "entrox: key file saved with its public key in the header, but stdout is unavailable"
+                );
+            }
+            Ok(())
+        }
+        "fernet" => {
+            let key = fernet::generate_key_base64()?;
+            sensitive_output::publish_sensitive_new(&args.output, |file| {
+                file.write_all(key.as_bytes())?;
+                file.write_all(b"\n")
+            })?;
             Ok(())
         }
         "raw" | "raw-32" | "entx-raw" => {
@@ -171,7 +195,7 @@ fn run_keygen(args: KeygenArgs) -> Result<(), EntroxError> {
             Ok(())
         }
         _ => Err(EntroxError::Usage(
-            "unknown keygen algorithm; expected age or raw",
+            "unknown keygen algorithm; expected age, fernet, or raw",
         )),
     }
 }
@@ -203,12 +227,13 @@ fn run_encrypt(mut args: EncryptArgs) -> Result<(), EntroxError> {
     hardening::harden_process();
     let envelope = Envelope::parse(&args.envelope)?;
     let max_memory_bytes = parse_byte_size(&args.max_memory)?;
-    let raw_output = !args.armor;
+    let raw_output = !args.armor && !matches!(envelope, Envelope::Fernet);
     let data_input_is_stdio = command_io::is_stdio(&args.io.input);
     key_input::validate_args(&args.key, data_input_is_stdio)?;
 
     enum EncryptPlan {
         Age(Result<Vec<AgeRecipient>, Option<u8>>),
+        Fernet,
         Entx(EntxCipher, EntxKdfSpec),
     }
 
@@ -279,6 +304,38 @@ fn run_encrypt(mut args: EncryptArgs) -> Result<(), EntroxError> {
                 EncryptPlan::Age(Err(log_n))
             }
         }
+        Envelope::Fernet => {
+            if !args.pubkey.is_empty() {
+                return Err(EntroxError::Usage(
+                    "--pubkey is only supported with --envelope age",
+                ));
+            }
+            if args.armor {
+                return Err(EntroxError::Usage(
+                    "--armor does not apply to --envelope fernet; Fernet tokens are URL-safe Base64",
+                ));
+            }
+            if args.algo.as_deref().is_some_and(|algo| algo != "fernet") {
+                return Err(EntroxError::Usage(
+                    "unknown algorithm for --envelope fernet; expected fernet",
+                ));
+            }
+            if args.kdf.is_some()
+                || args.kdf_mem.is_some()
+                || args.kdf_iter.is_some()
+                || args.kdf_parallel.is_some()
+            {
+                return Err(EntroxError::Usage(
+                    "KDF flags do not apply to --envelope fernet; use `entrox keygen -a fernet`",
+                ));
+            }
+            if args.key.password.is_some() {
+                return Err(EntroxError::Usage(
+                    "cannot supply Fernet key via --password; use --key-file, --key-stdin, --key-env, or --prompt-key",
+                ));
+            }
+            EncryptPlan::Fernet
+        }
         Envelope::Entx => {
             if !args.pubkey.is_empty() {
                 return Err(EntroxError::Usage(
@@ -332,6 +389,23 @@ fn run_encrypt(mut args: EncryptArgs) -> Result<(), EntroxError> {
                     input,
                     output,
                 ) {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        core_err = Some(err);
+                        Err(io::Error::other("encrypt failed"))
+                    }
+                }
+            });
+            if let Some(err) = core_err {
+                return Err(err);
+            }
+            io_res
+        }
+        EncryptPlan::Fernet => {
+            let key = key_input::resolve_fernet_key(cred, MissingBehavior::EncryptUsage)?;
+            let mut core_err: Option<EntroxError> = None;
+            let io_res = command_io::transform(&args.io, raw_output, None, |input, output| {
+                match fernet::encrypt_stream(&key, input, output, max_memory_bytes) {
                     Ok(()) => Ok(()),
                     Err(err) => {
                         core_err = Some(err);
@@ -535,6 +609,22 @@ fn run_decrypt(mut args: DecryptArgs) -> Result<(), EntroxError> {
                     )
                 }
             }
+            Envelope::Fernet => {
+                let key = match key_input::resolve_fernet_key(
+                    cred,
+                    MissingBehavior::DecryptCredentialsRequired,
+                ) {
+                    Ok(k) => k,
+                    Err(e) => return Ok(Err(e)),
+                };
+                write_verified_decrypt(
+                    out_is_stdio.then_some(&args.io.output),
+                    &args.io.output,
+                    stdout_guard.as_ref(),
+                    args.allow_partial_output,
+                    |dst| fernet::decrypt_stream(&key, reader, dst, max_memory_bytes),
+                )
+            }
             Envelope::Entx => {
                 let parsed = match ParsedEntxStream::read(
                     reader,
@@ -721,9 +811,16 @@ fn run_verify(algorithm: &str, expected: &str, path: &Path) -> Result<(), Entrox
 }
 
 fn run_analyze(args: &AnalyzeArgs) -> Result<ExitCode, EntroxError> {
+    for lang in &args.lang {
+        if lang != "unknown" && !is_supported_lang_code(lang) {
+            return Err(EntroxError::Usage(
+                "unsupported language code in --lang; expected e.g. en, es, fr, de, pt, it, tr, pl, nl",
+            ));
+        }
+    }
     let (mut sampled, _keep_handle) = open_sampled_input(&args.input, args.max_input_bytes)?;
     let _ = &mut sampled;
-    let report = analyze_sampled(&sampled, &CalibratedConfig::default());
+    let report = analyze_sampled_with_langs(&sampled, &CalibratedConfig::default(), &args.lang);
 
     let stdout = command_io::stdout()?;
     let mut lock = stdout.lock();
@@ -766,6 +863,10 @@ fn run_analyze(args: &AnalyzeArgs) -> Result<ExitCode, EntroxError> {
             s_stat: f64,
             s_stat_adj: f64,
             dict_coverage: f64,
+            language: Option<&'static str>,
+            script: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            text_reason: Option<String>,
         }
         #[derive(Serialize)]
         struct AnalyzeJson {
@@ -823,6 +924,9 @@ fn run_analyze(args: &AnalyzeArgs) -> Result<ExitCode, EntroxError> {
                 s_stat: round4(report.terminal.s_stat),
                 s_stat_adj: round4(report.terminal.s_stat_adj),
                 dict_coverage: round4(report.terminal.dict_coverage),
+                language: report.terminal.language,
+                script: report.terminal.script,
+                text_reason: report.terminal.text_reason.clone(),
             },
             candidate_hints: report.candidate_hints,
         };
@@ -876,12 +980,14 @@ fn run_analyze(args: &AnalyzeArgs) -> Result<ExitCode, EntroxError> {
     }
     writeln!(
         lock,
-        "terminal_score: {:.4} (det={:.4}, stat={:.4}, adj={:.4}, dict={:.1}%)",
+        "terminal_score: {:.4} (det={:.4}, stat={:.4}, adj={:.4}, dict={:.1}%, script={}, lang={})",
         report.terminal.total,
         report.terminal.s_det,
         report.terminal.s_stat,
         report.terminal.s_stat_adj,
         report.terminal.dict_coverage * 100.0,
+        tty::visible(report.terminal.script),
+        tty::visible(report.terminal.language.unwrap_or("-")),
     )?;
     if report.candidate_hints.is_empty() {
         writeln!(lock, "candidate_hints: none")?;
@@ -932,6 +1038,9 @@ fn run_auto(args: AutoArgs) -> Result<ExitCode, EntroxError> {
         min_confidence: args.min_confidence,
         top: args.top,
         threads,
+        deep: args.deep,
+        scan: args.scan,
+        langs: args.lang.clone(),
         only,
         exclude,
         hint,
@@ -957,7 +1066,7 @@ fn run_auto(args: AutoArgs) -> Result<ExitCode, EntroxError> {
                 budget: BudgetSnapshot::default(),
                 guardrail: Some(guardrail),
             };
-            emit_auto_json(&outcome)?;
+            emit_auto_json(&outcome, None, None)?;
             return Ok(ExitCode::from(code));
         }
         Err(err) => return Err(err),
@@ -982,13 +1091,57 @@ fn run_auto(args: AutoArgs) -> Result<ExitCode, EntroxError> {
         None
     };
 
-    let outcome = solve_auto(
+    let ledger = BudgetLedger::new(opts.max_memory_bytes, opts.max_nodes, opts.timeout);
+    let mut outcome = solve_auto_with_ledger(
         &mut sampled,
         &opts,
         staged
             .as_mut()
             .map(|tmp| tmp.0.as_file_mut() as &mut dyn Write),
+        &ledger,
     )?;
+
+    let mut solver_status = None;
+    let scan_report = if args.scan
+        && !matches!(
+            outcome.status,
+            AnalysisStatus::Guardrail | AnalysisStatus::TruncatedByTimeout
+        ) {
+        let result = scan_sampled_and_peel(&mut sampled, &opts, &ledger);
+        outcome.budget = ledger.snapshot();
+        match result {
+            Ok(report) => {
+                if matches!(
+                    outcome.status,
+                    AnalysisStatus::NoSolution | AnalysisStatus::Ambiguous
+                ) && !report.findings.is_empty()
+                {
+                    solver_status = Some(outcome.status);
+                    outcome.status = AnalysisStatus::ScanOnly;
+                    outcome.exit_code = 0;
+                }
+                Some(report)
+            }
+            Err(error @ EntroxError::Timeout) => {
+                solver_status = Some(outcome.status);
+                outcome.status = AnalysisStatus::TruncatedByTimeout;
+                outcome.exit_code = error.exit_code();
+                outcome.warnings.push("scan timed out".into());
+                None
+            }
+            Err(error @ EntroxError::Guardrail(guardrail)) => {
+                solver_status = Some(outcome.status);
+                outcome.status = AnalysisStatus::Guardrail;
+                outcome.exit_code = error.exit_code();
+                outcome.warnings.push(guardrail.to_string());
+                outcome.guardrail = Some(guardrail);
+                None
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
 
     if outcome.status == AnalysisStatus::Solved && !args.dry_run {
         if out_is_stdio {
@@ -1033,9 +1186,9 @@ fn run_auto(args: AutoArgs) -> Result<ExitCode, EntroxError> {
     }
 
     if args.json {
-        emit_auto_json(&outcome)?;
-    } else if !args.quiet {
-        emit_auto_stderr(&outcome, args.verbose);
+        emit_auto_json(&outcome, scan_report.as_ref(), solver_status)?;
+    } else if !args.quiet || outcome.status == AnalysisStatus::ScanOnly {
+        emit_auto_stderr(&outcome, scan_report.as_ref(), args.verbose);
     }
 
     Ok(ExitCode::from(outcome.exit_code))
@@ -1058,7 +1211,7 @@ fn resolve_auto_op(raw: &str, flag: &str) -> Result<Operation, EntroxError> {
             _ => EntroxError::Usage("unknown operation in --exclude"),
         })?;
     if flag == "--hint"
-        && (op.spec().solver_tier != SolverTier::Tier1Fast || auto_direction(op).is_none())
+        && (op.spec().solver_tier == SolverTier::ManualOnly || auto_direction(op).is_none())
     {
         return Err(EntroxError::Usage(
             "--hint operation does not support auto decoding or decompression",
@@ -1181,7 +1334,11 @@ fn open_sampled_input(
     Ok((sampled, Some(file)))
 }
 
-fn emit_auto_json(outcome: &AutoOutcome) -> Result<(), EntroxError> {
+fn emit_auto_json(
+    outcome: &AutoOutcome,
+    scan: Option<&ScanReport>,
+    solver_status: Option<AnalysisStatus>,
+) -> Result<(), EntroxError> {
     #[derive(Serialize)]
     struct JsonInputInfo<'a> {
         bytes: u64,
@@ -1193,12 +1350,16 @@ fn emit_auto_json(outcome: &AutoOutcome) -> Result<(), EntroxError> {
         command: &'static str,
         exit_code: u8,
         status: AnalysisStatus,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        solver_status: Option<AnalysisStatus>,
         input: JsonInputInfo<'a>,
         #[serde(skip_serializing_if = "Option::is_none")]
         hint_tried: &'a Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         hint_matched_first_layer: &'a Option<bool>,
         results: &'a [AutoResultEntry],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scan: Option<&'a ScanReport>,
         warnings: &'a [String],
         budget: &'a BudgetSnapshot,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1210,6 +1371,7 @@ fn emit_auto_json(outcome: &AutoOutcome) -> Result<(), EntroxError> {
         command: "auto",
         exit_code: outcome.exit_code,
         status: outcome.status,
+        solver_status,
         input: JsonInputInfo {
             bytes: outcome.input_bytes,
             blake3: &outcome.input_blake3,
@@ -1217,6 +1379,7 @@ fn emit_auto_json(outcome: &AutoOutcome) -> Result<(), EntroxError> {
         hint_tried: &outcome.hint_tried,
         hint_matched_first_layer: &outcome.hint_matched_first_layer,
         results: &outcome.results,
+        scan,
         warnings: &outcome.warnings,
         budget: &outcome.budget,
         guardrail: outcome.guardrail,
@@ -1231,7 +1394,7 @@ fn emit_auto_json(outcome: &AutoOutcome) -> Result<(), EntroxError> {
     Ok(())
 }
 
-fn emit_auto_stderr(outcome: &AutoOutcome, verbose: u8) {
+fn emit_auto_stderr(outcome: &AutoOutcome, scan: Option<&ScanReport>, verbose: u8) {
     let mut err = io::stderr().lock();
     let _ = writeln!(
         err,
@@ -1276,6 +1439,43 @@ fn emit_auto_stderr(outcome: &AutoOutcome, verbose: u8) {
                 entry.output.bytes,
                 tty::visible(&entry.reason),
             );
+        }
+    }
+    if let Some(scan_report) = scan {
+        let _ = writeln!(
+            err,
+            "entrox auto scan: scanned={}B truncated={} findings={}",
+            scan_report.scanned_bytes,
+            scan_report.truncated,
+            scan_report.findings.len()
+        );
+        for f in &scan_report.findings {
+            let peel_summary = f
+                .peeled_results
+                .first()
+                .and_then(|r| r.output.preview.as_deref())
+                .unwrap_or("");
+            if peel_summary.is_empty() {
+                let _ = writeln!(
+                    err,
+                    "  finding: kind={} offset={} len={} preview={} details={}",
+                    f.kind.as_str(),
+                    f.offset,
+                    f.length,
+                    tty::visible(&f.preview),
+                    tty::visible(f.details.as_deref().unwrap_or("-")),
+                );
+            } else {
+                let _ = writeln!(
+                    err,
+                    "  finding: kind={} offset={} len={} preview={} -> decoded={}",
+                    f.kind.as_str(),
+                    f.offset,
+                    f.length,
+                    tty::visible(&f.preview),
+                    tty::visible(peel_summary),
+                );
+            }
         }
     }
     for warning in &outcome.warnings {

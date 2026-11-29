@@ -1,6 +1,7 @@
 pub mod age;
 pub mod armor;
 pub mod entx;
+pub mod fernet;
 pub mod stream;
 
 use std::io;
@@ -14,6 +15,7 @@ pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
 pub enum Envelope {
     Age,
     Entx,
+    Fernet,
 }
 
 impl Envelope {
@@ -21,11 +23,12 @@ impl Envelope {
         match value {
             "age" => Ok(Self::Age),
             "entx" => Ok(Self::Entx),
+            "fernet" => Ok(Self::Fernet),
             "raw" | "openssl" => Err(EntroxError::Usage(
-                "--envelope raw and openssl are not supported in this release; use age or entx",
+                "--envelope raw and openssl are not supported in this release; use age, entx, or fernet",
             )),
             _ => Err(EntroxError::Usage(
-                "unknown --envelope value; expected age or entx",
+                "unknown --envelope value; expected age, entx, or fernet",
             )),
         }
     }
@@ -208,6 +211,25 @@ pub fn fuzz_age(data: &[u8]) {
         },
     );
     let _ = age::parse_identities_reader(data);
+}
+
+/// Fuzz driver for untrusted Fernet tokens and keys.
+#[doc(hidden)]
+pub fn fuzz_fernet(data: &[u8]) {
+    let key = fuzz_secret(&[0x3Cu8; 32]);
+    let _ = fernet::decrypt_stream(
+        &key,
+        data,
+        FuzzSink {
+            written: 0,
+            limit: 1024 * 1024,
+        },
+        256 * 1024,
+    );
+    let _ = fernet::parse_header_metadata(data);
+    if let Ok(s) = std::str::from_utf8(data) {
+        let _ = fernet::parse_key(s);
+    }
 }
 
 #[cfg(test)]

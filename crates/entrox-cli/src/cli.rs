@@ -18,15 +18,21 @@ pub(super) struct Cli {
 pub(super) enum Command {
     /// Inspect statistical signals, structure, and likely encodings without writing decoded output.
     Analyze(AnalyzeArgs),
-    /// Automatically detect and peel Tier-1 encoding, compression, and classical layers.
+    /// Automatically detect and peel Tier-1/Tier-2 encoding, compression, and classical layers.
     Auto(AutoArgs),
+    /// Inspect structural metadata for OpenSSL Salted__, age, ENTX, Fernet, JWT, PEM, and containers.
+    Inspect(InspectArgs),
+    /// Run built-in runtime, hardening, backend, and feature diagnostics.
+    Doctor(DoctorArgs),
+    /// Benchmark core hashing, codec, compression, and crypto backends locally.
+    Bench(BenchArgs),
     /// Encode raw bytes or apply a classical transform.
     Encode(CodecArgs),
     /// Decode or reverse a transform. Stdout may contain partial output on failure.
     Decode(CodecArgs),
-    /// Encrypt bytes into an age (default) or experimental ENTX container.
+    /// Encrypt bytes into an age (default), Fernet, or experimental ENTX container.
     Encrypt(EncryptArgs),
-    /// Decrypt an age (default) or experimental ENTX container with full verification.
+    /// Decrypt an age (default), Fernet, or experimental ENTX container with full verification.
     Decrypt(DecryptArgs),
     /// Generate a secret key file without overwriting an existing file.
     Keygen(KeygenArgs),
@@ -84,7 +90,40 @@ pub(super) struct AnalyzeArgs {
     /// Maximum source bytes read from input.
     #[arg(long)]
     pub(super) max_input_bytes: Option<u64>,
+    /// Limit Latin language scoring to comma-separated ISO codes (e.g. en,es,fr,de).
+    #[arg(long, value_delimiter = ',', value_name = "LANGS")]
+    pub(super) lang: Vec<String>,
     /// Emit structured JSON analysis output on stdout.
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct InspectArgs {
+    /// Read a regular file, or use '-' for stdin.
+    #[arg(short, long, default_value = "-")]
+    pub(super) input: PathBuf,
+    /// Require the input to fit this byte limit (hard ceiling: 64 MiB). By default, sample up to 16 MiB.
+    #[arg(long)]
+    pub(super) max_input_bytes: Option<u64>,
+    /// Emit JSON on stdout, including whether the input length is exact and what the digests cover.
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct DoctorArgs {
+    /// Emit structured JSON diagnostic output on stdout.
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+#[derive(Args)]
+pub(super) struct BenchArgs {
+    /// In-memory payload size used per throughput benchmark (default: 1MiB, max: 16MiB).
+    #[arg(long, default_value = "1MiB", value_name = "SIZE")]
+    pub(super) bytes: String,
+    /// Emit structured JSON benchmark output on stdout.
     #[arg(long)]
     pub(super) json: bool,
 }
@@ -109,6 +148,15 @@ pub(super) struct AutoArgs {
     /// Maximum number of ranked results to include.
     #[arg(long, default_value_t = DEFAULT_TOP_RESULTS)]
     pub(super) top: usize,
+    /// Enable heavy Tier-2 classical crackers (including substitution hill-climb) across beams.
+    #[arg(long)]
+    pub(super) deep: bool,
+    /// Extract and peel embedded tokens. Findings without a decoded payload are reported as scan_only.
+    #[arg(long)]
+    pub(super) scan: bool,
+    /// Limit Latin language scoring to comma-separated ISO codes (e.g. en,es,fr,de).
+    #[arg(long, value_delimiter = ',', value_name = "LANGS")]
+    pub(super) lang: Vec<String>,
     /// Restrict search to comma-separated operation IDs or aliases.
     #[arg(long, value_delimiter = ',', value_name = "OPS")]
     pub(super) only: Vec<String>,
@@ -133,7 +181,7 @@ pub(super) struct AutoArgs {
     /// Emit structured JSON schema v1 output on stdout.
     #[arg(long)]
     pub(super) json: bool,
-    /// Suppress diagnostic summary lines on stderr.
+    /// Suppress diagnostic summary lines on stderr, except scan-only findings.
     #[arg(short, long)]
     pub(super) quiet: bool,
     /// Show detailed scoring diagnostics on stderr.
@@ -177,7 +225,7 @@ pub(super) struct KeyArgs {
 
 #[derive(Args)]
 pub(super) struct EncryptArgs {
-    /// Envelope format: age (default) or entx (experimental opt-in).
+    /// Envelope format: age (default), fernet, or entx (experimental opt-in).
     #[arg(long, default_value = "age")]
     pub(super) envelope: String,
     /// Cipher or backend selection (e.g. xchacha20-poly1305 or aes-256-gcm for entx).
@@ -201,7 +249,7 @@ pub(super) struct EncryptArgs {
     /// Emit ASCII-armored PEM output instead of binary ciphertext.
     #[arg(long)]
     pub(super) armor: bool,
-    /// Memory cap for KDF operations (default: 512MiB).
+    /// Memory cap for KDF/buffer operations (default: 512MiB).
     #[arg(long, default_value = "512MiB", value_name = "SIZE")]
     pub(super) max_memory: String,
     /// Permit higher KDF cost profiles within hard memory caps.
@@ -215,10 +263,10 @@ pub(super) struct EncryptArgs {
 
 #[derive(Args)]
 pub(super) struct DecryptArgs {
-    /// Envelope format: age (default) or entx (experimental opt-in).
+    /// Envelope format: age (default), fernet, or entx (experimental opt-in).
     #[arg(long, default_value = "age")]
     pub(super) envelope: String,
-    /// Maximum KDF memory allowed when decrypting untrusted headers (default: 512MiB).
+    /// Maximum KDF/buffer memory allowed when decrypting untrusted headers (default: 512MiB).
     #[arg(long, default_value = "512MiB", value_name = "SIZE")]
     pub(super) max_memory: String,
     /// Permit higher KDF cost profiles within hard memory caps.
@@ -235,7 +283,7 @@ pub(super) struct DecryptArgs {
 
 #[derive(Args)]
 pub(super) struct KeygenArgs {
-    /// Key type: age (default X25519 keypair) or raw (32-byte key hex for ENTX).
+    /// Key type: age (default X25519 keypair), fernet (URL-safe Base64 key), or raw (32-byte key hex for ENTX).
     #[arg(short, long, default_value = "age")]
     pub(super) algo: String,
     /// Asymmetric curve selection (x25519).
@@ -251,7 +299,7 @@ pub(super) struct CodecArgs {
     /// Encoding or classical operation; see `entrox list`.
     #[arg(short, long)]
     pub(super) algo: String,
-    /// Operation-specific parameter: shift=N for Caesar or key=N for XOR.
+    /// Operation-specific parameter (e.g. shift=N, key=VALUE, rails=N, bits=N).
     #[arg(short, long, value_name = "KEY=VALUE")]
     pub(super) param: Option<String>,
     #[command(flatten)]

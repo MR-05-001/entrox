@@ -2,15 +2,15 @@
 .el .ds Aq '
 .TH ENTROX-ENCRYPT 1  "Entrox 0.1.0" "Entrox Reference"
 .SH NAME
-entrox\-encrypt \- Encrypt bytes into an age (default) or experimental ENTX container
+entrox\-encrypt \- Encrypt bytes into an age (default), Fernet, or experimental ENTX container
 .SH SYNOPSIS
-\fBentrox encrypt\fR [\fB\-\-envelope\fR] [\fB\-a\fR|\fB\-\-algo\fR] [\fB\-\-pubkey\fR] [\fB\-\-kdf\fR] [\fB\-\-kdf\-mem\fR] [\fB\-\-kdf\-iter\fR] [\fB\-\-kdf\-parallel\fR] [\fB\-\-armor\fR] [\fB\-\-max\-memory\fR] [\fB\-\-allow\-expensive\-kdf\fR] [\fB\-\-prompt\-key\fR] [\fB\-\-key\-file\fR] [\fB\-\-key\-stdin\fR] [\fB\-\-key\-env\fR] [\fB\-\-password\fR] [\fB\-i\fR|\fB\-\-input\fR] [\fB\-o\fR|\fB\-\-output\fR] [\fB\-f\fR|\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+\fBentrox encrypt\fR [\fB\-\-envelope\fR] [\fB\-a\fR|\fB\-\-algo\fR] [\fB\-\-pubkey\fR] [\fB\-\-kdf\fR] [\fB\-\-kdf\-mem\fR] [\fB\-\-kdf\-iter\fR] [\fB\-\-kdf\-parallel\fR] [\fB\-\-armor\fR] [\fB\-\-max\-memory\fR] [\fB\-\-allow\-expensive\-kdf\fR] [\fB\-\-prompt\-key\fR] [\fB\-\-key\-file\fR] [\fB\-\-key\-stdin\fR] [\fB\-\-key\-env\fR] [\fB\-\-password\fR] [\fB\-i\fR|\fB\-\-input\fR] [\fB\-o\fR|\fB\-\-output\fR] [\fB\-f\fR|\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR]
 .SH DESCRIPTION
-Encrypt bytes into an age (default) or experimental ENTX container
+Encrypt bytes into an age (default), Fernet, or experimental ENTX container
 .SH OPTIONS
 .TP
 \fB\-\-envelope\fR \fI<ENVELOPE>\fR [default: age]
-Envelope format: age (default) or entx (experimental opt\-in)
+Envelope format: age (default), fernet, or entx (experimental opt\-in)
 .TP
 \fB\-a\fR, \fB\-\-algo\fR \fI<ALGO>\fR
 Cipher or backend selection (e.g. xchacha20\-poly1305 or aes\-256\-gcm for entx)
@@ -34,7 +34,7 @@ Parallelism lanes for Argon2id or scrypt p parameter
 Emit ASCII\-armored PEM output instead of binary ciphertext
 .TP
 \fB\-\-max\-memory\fR \fI<SIZE>\fR [default: 512MiB]
-Memory cap for KDF operations (default: 512MiB)
+Memory cap for KDF/buffer operations (default: 512MiB)
 .TP
 \fB\-\-allow\-expensive\-kdf\fR
 Permit higher KDF cost profiles within hard memory caps

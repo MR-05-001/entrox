@@ -60,6 +60,7 @@ enum ExpectedOutcome {
     Solved(Vec<u8>),
     InconclusiveShort,
     RandomNegative,
+    AdversarialNegative,
 }
 
 fn encode_steps(input: &[u8], steps: &[(Operation, Option<&str>)]) -> Vec<u8> {
@@ -210,6 +211,146 @@ fn build_corpus(seed: u64) -> Vec<Case> {
             input: b"SGVsbG8h".to_vec(),
             expect: ExpectedOutcome::InconclusiveShort,
         },
+        // Phase 0.2 Tier-2 classical cipher families (with §7.4 unseen-holdout + min-data guards).
+        Case {
+            split: "train",
+            family: "repeating_xor",
+            input: encode_steps(
+                b"Burning 'em, if you ain't quick and nimble I go crazy when I hear a cymbal and the rhythm keeps moving through every layer cleanly.",
+                &[(Operation::RepeatingXor, Some("key=ICE"))],
+            ),
+            expect: ExpectedOutcome::Solved(
+                b"Burning 'em, if you ain't quick and nimble I go crazy when I hear a cymbal and the rhythm keeps moving through every layer cleanly.".to_vec(),
+            ),
+        },
+        Case {
+            split: "eval",
+            family: "repeating_xor",
+            input: encode_steps(
+                b"Repeating key exclusive-or over multi-byte secrets recovers English text cleanly once there are at least twenty five bytes per key byte.",
+                &[
+                    (Operation::RepeatingXor, Some("key=KEYS")),
+                    (Operation::Base64, None),
+                ],
+            ),
+            expect: ExpectedOutcome::Solved(
+                b"Repeating key exclusive-or over multi-byte secrets recovers English text cleanly once there are at least twenty five bytes per key byte.".to_vec(),
+            ),
+        },
+        Case {
+            split: "train",
+            family: "vigenere",
+            input: encode_steps(
+                b"Attack at dawn near the northern bridge once every lookout reports clear visibility across the frozen river valley before sunrise arrives.",
+                &[(Operation::Vigenere, Some("key=LEMON"))],
+            ),
+            expect: ExpectedOutcome::Solved(
+                b"Attack at dawn near the northern bridge once every lookout reports clear visibility across the frozen river valley before sunrise arrives.".to_vec(),
+            ),
+        },
+        Case {
+            split: "eval",
+            family: "affine",
+            input: encode_steps(
+                b"Affine cipher transformation over ordinary English words should invert cleanly back to plaintext.",
+                &[(Operation::Affine, Some("key=5,8"))],
+            ),
+            expect: ExpectedOutcome::Solved(
+                b"Affine cipher transformation over ordinary English words should invert cleanly back to plaintext.".to_vec(),
+            ),
+        },
+        Case {
+            split: "eval",
+            family: "railfence",
+            input: encode_steps(
+                b"Railfence transposition scatters letters across zig-zag rails while preserving English character distribution.",
+                &[(Operation::Railfence, Some("rails=4"))],
+            ),
+            expect: ExpectedOutcome::Solved(
+                b"Railfence transposition scatters letters across zig-zag rails while preserving English character distribution.".to_vec(),
+            ),
+        },
+        // Non-English Latin profile coverage (T-31, feature `lang-packs`).
+        Case {
+            split: "train",
+            family: "non_english_latin",
+            input: encode_steps(
+                "El análisis automático de archivos permite detectar mensajes ocultos en español sin falsos positivos ni errores de codificación.".as_bytes(),
+                &[(Operation::Base64, None)],
+            ),
+            expect: ExpectedOutcome::Solved(
+                "El análisis automático de archivos permite detectar mensajes ocultos en español sin falsos positivos ni errores de codificación.".as_bytes().to_vec(),
+            ),
+        },
+        Case {
+            split: "eval",
+            family: "non_english_latin",
+            input: encode_steps(
+                "L'analyse automatique des données permet de reconnaître les textes français avec une grande précision et sans ambiguïté.".as_bytes(),
+                &[(Operation::Caesar, Some("shift=7")), (Operation::Base64, None)],
+            ),
+            expect: ExpectedOutcome::Solved(
+                "L'analyse automatique des données permet de reconnaître les textes français avec une grande précision et sans ambiguïté.".as_bytes().to_vec(),
+            ),
+        },
+        Case {
+            split: "eval",
+            family: "non_english_latin",
+            input: encode_steps(
+                "Automatische gegevensanalyse herkent Nederlandse teksten betrouwbaar op basis van letterfrequenties en normale woordstructuur.".as_bytes(),
+                &[(Operation::Base64, None)],
+            ),
+            expect: ExpectedOutcome::Solved(
+                "Automatische gegevensanalyse herkent Nederlandse teksten betrouwbaar op basis van letterfrequenties en normale woordstructuur.".as_bytes().to_vec(),
+            ),
+        },
+        // Non-Latin script coverage (T-23: Cyrillic, Devanagari, Tamil, Arabic, Japanese).
+        Case {
+            split: "train",
+            family: "non_latin_unicode",
+            input: encode_steps(
+                "Этот тестовый текст на русском языке проверяет корректное распознавание кириллицы без ложных срабатываний.".as_bytes(),
+                &[(Operation::Utf16Le, None), (Operation::Base64, None)],
+            ),
+            expect: ExpectedOutcome::Solved(
+                "Этот тестовый текст на русском языке проверяет корректное распознавание кириллицы без ложных срабатываний.".as_bytes().to_vec(),
+            ),
+        },
+        Case {
+            split: "eval",
+            family: "non_latin_unicode",
+            input: encode_steps(
+                "தமிழ் மொழியில் எழுதப்பட்ட இந்த சோதனை வாக்கியம் சரியான குறியீட்டு அமைப்பை உறுதி செய்கிறது.".as_bytes(),
+                &[(Operation::Utf16Le, None), (Operation::Base64, None)],
+            ),
+            expect: ExpectedOutcome::Solved(
+                "தமிழ் மொழியில் எழுதப்பட்ட இந்த சோதனை வாக்கியம் சரியான குறியீட்டு அமைப்பை உறுதி செய்கிறது.".as_bytes().to_vec(),
+            ),
+        },
+        Case {
+            split: "eval",
+            family: "non_latin_unicode",
+            input: encode_steps(
+                "この日本語のテスト文は、漢字と仮名の自然な混在と句読点の構造を正しく認識することを確認します。".as_bytes(),
+                &[(Operation::Utf16Le, None), (Operation::Base64, None)],
+            ),
+            expect: ExpectedOutcome::Solved(
+                "この日本語のテスト文は、漢字と仮名の自然な混在と句読点の構造を正しく認識することを確認します。".as_bytes().to_vec(),
+            ),
+        },
+        // Adversarial false-positive gates: Base64->UTF-16 CJK collisions & uniform Latin gibberish.
+        Case {
+            split: "eval",
+            family: "negative_utf16_b64",
+            input: b"K3x9Q2pL8mR5vT1wY7zB4nM6sD0fG2hJ4kL6pQ8rS0tU2vW4xY6zA8bC0dE2fG4=".to_vec(),
+            expect: ExpectedOutcome::AdversarialNegative,
+        },
+        Case {
+            split: "eval",
+            family: "negative_latin_gibberish",
+            input: b"xkqzmw vbtjrh plfngd cswyvk btrqzx mnhjkp fdlwvc qrstyz xkqzmw vbtjrh plfngd cswyvk.".to_vec(),
+            expect: ExpectedOutcome::AdversarialNegative,
+        },
     ];
 
     let mut rng = Rng64(seed);
@@ -270,6 +411,10 @@ pub fn run_calibration() -> Result<CalibrationReport, String> {
                 }
                 !fp
             }
+            ExpectedOutcome::AdversarialNegative => outcome
+                .results
+                .first()
+                .is_none_or(|r| r.confidence < opts.min_confidence),
         };
 
         if case.split == "train" {

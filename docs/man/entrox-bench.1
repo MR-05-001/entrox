@@ -1,0 +1,19 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH ENTROX-BENCH 1  "Entrox 0.1.0" "Entrox Reference"
+.SH NAME
+entrox\-bench \- Benchmark core hashing, codec, compression, and crypto backends locally
+.SH SYNOPSIS
+\fBentrox bench\fR [\fB\-\-bytes\fR] [\fB\-\-json\fR] [\fB\-h\fR|\fB\-\-help\fR]
+.SH DESCRIPTION
+Benchmark core hashing, codec, compression, and crypto backends locally
+.SH OPTIONS
+.TP
+\fB\-\-bytes\fR \fI<SIZE>\fR [default: 1MiB]
+In\-memory payload size used per throughput benchmark (default: 1MiB, max: 16MiB)
+.TP
+\fB\-\-json\fR
+Emit structured JSON benchmark output on stdout
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

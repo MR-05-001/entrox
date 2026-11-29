@@ -2,18 +2,18 @@
 .el .ds Aq '
 .TH ENTROX-DECRYPT 1  "Entrox 0.1.0" "Entrox Reference"
 .SH NAME
-entrox\-decrypt \- Decrypt an age (default) or experimental ENTX container with full verification
+entrox\-decrypt \- Decrypt an age (default), Fernet, or experimental ENTX container with full verification
 .SH SYNOPSIS
-\fBentrox decrypt\fR [\fB\-\-envelope\fR] [\fB\-\-max\-memory\fR] [\fB\-\-allow\-expensive\-kdf\fR] [\fB\-\-allow\-partial\-output\fR] [\fB\-\-prompt\-key\fR] [\fB\-\-key\-file\fR] [\fB\-\-key\-stdin\fR] [\fB\-\-key\-env\fR] [\fB\-\-password\fR] [\fB\-i\fR|\fB\-\-input\fR] [\fB\-o\fR|\fB\-\-output\fR] [\fB\-f\fR|\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+\fBentrox decrypt\fR [\fB\-\-envelope\fR] [\fB\-\-max\-memory\fR] [\fB\-\-allow\-expensive\-kdf\fR] [\fB\-\-allow\-partial\-output\fR] [\fB\-\-prompt\-key\fR] [\fB\-\-key\-file\fR] [\fB\-\-key\-stdin\fR] [\fB\-\-key\-env\fR] [\fB\-\-password\fR] [\fB\-i\fR|\fB\-\-input\fR] [\fB\-o\fR|\fB\-\-output\fR] [\fB\-f\fR|\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR]
 .SH DESCRIPTION
-Decrypt an age (default) or experimental ENTX container with full verification
+Decrypt an age (default), Fernet, or experimental ENTX container with full verification
 .SH OPTIONS
 .TP
 \fB\-\-envelope\fR \fI<ENVELOPE>\fR [default: age]
-Envelope format: age (default) or entx (experimental opt\-in)
+Envelope format: age (default), fernet, or entx (experimental opt\-in)
 .TP
 \fB\-\-max\-memory\fR \fI<SIZE>\fR [default: 512MiB]
-Maximum KDF memory allowed when decrypting untrusted headers (default: 512MiB)
+Maximum KDF/buffer memory allowed when decrypting untrusted headers (default: 512MiB)
 .TP
 \fB\-\-allow\-expensive\-kdf\fR
 Permit higher KDF cost profiles within hard memory caps

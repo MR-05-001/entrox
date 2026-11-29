@@ -230,6 +230,10 @@ impl<R: Read> ParsedEntxStream<R> {
         matches!(self.kdf, EntxKdfSpec::RawKey)
     }
 
+    pub fn chunk_size_bytes(&self) -> usize {
+        1usize << self.chunk_size_exp
+    }
+
     pub fn decrypt_into(
         self,
         credential: &EntxCredential,
@@ -573,8 +577,9 @@ fn check_scrypt_bounds(
     let n = 1u128
         .checked_shl(u32::from(log2_n))
         .ok_or(EntroxError::Guardrail(Guardrail::KdfLimit))?;
+    // Sequential scrypt keeps the ROMix table, p input blocks, and one scratch block.
     let total_blocks = n
-        .checked_add(u128::from(p))
+        .checked_add(u128::from(p) + 1)
         .ok_or(EntroxError::Guardrail(Guardrail::KdfLimit))?;
     let mem_bytes = 128u128
         .checked_mul(u128::from(r))

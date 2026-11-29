@@ -26,3 +26,17 @@ path = "fuzz_targets/age_decrypt.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fernet_decrypt"
+path = "fuzz_targets/fernet_decrypt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "inspect_parse"
+path = "fuzz_targets/inspect_parse.rs"
+test = false
+doc = false
+bench = false

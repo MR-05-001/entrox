@@ -27,6 +27,21 @@ const PAGES: &[ManualPage] = &[
         roff: include_str!("../../../docs/man/entrox-auto.1"),
     },
     ManualPage {
+        topic: "inspect",
+        aliases: &["entrox-inspect"],
+        roff: include_str!("../../../docs/man/entrox-inspect.1"),
+    },
+    ManualPage {
+        topic: "doctor",
+        aliases: &["entrox-doctor"],
+        roff: include_str!("../../../docs/man/entrox-doctor.1"),
+    },
+    ManualPage {
+        topic: "bench",
+        aliases: &["entrox-bench"],
+        roff: include_str!("../../../docs/man/entrox-bench.1"),
+    },
+    ManualPage {
         topic: "encode",
         aliases: &["entrox-encode"],
         roff: include_str!("../../../docs/man/entrox-encode.1"),
@@ -126,7 +141,7 @@ pub(super) fn run_manual(args: &ManualArgs) -> Result<(), EntroxError> {
         .iter()
         .find(|p| p.topic == normalized || p.aliases.contains(&query.as_str()))
         .ok_or(EntroxError::Usage(
-            "unknown manual topic; try: entrox, analyze, auto, encode, decode, encrypt, decrypt, keygen, compress, decompress, hash, verify, pipe, list, explain, manual, envelope, algorithms",
+            "unknown manual topic; try: entrox, analyze, auto, inspect, doctor, bench, encode, decode, encrypt, decrypt, keygen, compress, decompress, hash, verify, pipe, list, explain, manual, envelope, algorithms",
         ))?;
 
     let rendered = render_roff(page.roff);

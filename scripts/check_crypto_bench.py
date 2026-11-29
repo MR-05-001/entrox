@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -62,7 +63,7 @@ def open_windows_process_api():
     return ctypes, Counters, kernel, memory_info
 
 
-def poll_windows_peaks(processes):
+def poll_windows_peaks(processes, deadline=None):
     ctypes, Counters, kernel, memory_info = open_windows_process_api()
     query_information, vm_read = 0x0400, 0x0010
     handles = []
@@ -75,7 +76,8 @@ def poll_windows_peaks(processes):
         handles.append(handle)
 
     peaks = [0] * len(processes)
-    deadline = time.monotonic() + TIMEOUT_SECONDS
+    if deadline is None:
+        deadline = time.monotonic() + TIMEOUT_SECONDS
     try:
         while True:
             all_done = True
@@ -167,17 +169,21 @@ def run_raw_streaming_pipe(binary, raw_key, directory, size_mib):
     err_enc_path = directory / "pipe-enc.stderr"
     err_dec_path = directory / "pipe-dec.stderr"
     start = time.monotonic()
+    deadline = start + TIMEOUT_SECONDS
+    use_process_groups = sys.platform != "win32"
     with err_enc_path.open("wb") as err_enc, err_dec_path.open("wb") as err_dec:
         with subprocess.Popen(
             enc_cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=err_enc,
+            start_new_session=use_process_groups,
         ) as p_enc, subprocess.Popen(
             dec_cmd,
             stdin=p_enc.stdout,
             stdout=subprocess.PIPE,
             stderr=err_dec,
+            start_new_session=use_process_groups,
         ) as p_dec:
             p_enc.stdout.close()
 
@@ -199,24 +205,33 @@ def run_raw_streaming_pipe(binary, raw_key, directory, size_mib):
                     p_dec.stdout.close()
                 return total, actual.hexdigest()
 
-            try:
-                with ThreadPoolExecutor(max_workers=2) as pool:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                try:
                     fut_feed = pool.submit(feed_input)
                     fut_read = pool.submit(read_and_hash)
                     if sys.platform == "win32":
-                        peaks = poll_windows_peaks([p_enc, p_dec])
+                        peaks = poll_windows_peaks([p_enc, p_dec], deadline)
                         metric = "observed peak working set"
                     else:
-                        p_enc.wait(timeout=TIMEOUT_SECONDS)
-                        p_dec.wait(timeout=TIMEOUT_SECONDS)
+                        p_enc.wait(timeout=max(0, deadline - time.monotonic()))
+                        p_dec.wait(timeout=max(0, deadline - time.monotonic()))
                         peaks = [0, 0]
                         metric = "peak RSS"
-                    fut_feed.result()
-                    actual_bytes, actual_digest = fut_read.result()
-            finally:
-                for p in (p_enc, p_dec):
-                    if p.poll() is None:
-                        p.kill()
+                    fut_feed.result(timeout=max(0, deadline - time.monotonic()))
+                    actual_bytes, actual_digest = fut_read.result(
+                        timeout=max(0, deadline - time.monotonic())
+                    )
+                except BaseException:
+                    # Stop time(1) and the CLI it wraps before waiting for the pipe workers.
+                    for p in (p_enc, p_dec):
+                        if use_process_groups:
+                            try:
+                                os.killpg(p.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                        elif p.poll() is None:
+                            p.kill()
+                    raise
 
     elapsed = time.monotonic() - start
     if p_enc.returncode != 0:

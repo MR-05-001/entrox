@@ -160,62 +160,87 @@ fn validate_unix_leaf(
 }
 
 #[cfg(unix)]
+const STAGE_FILE: &str = "data";
+
+#[cfg(unix)]
+struct StageDirectory<'a> {
+    parent: &'a std::os::fd::OwnedFd,
+    name: String,
+    fd: std::os::fd::OwnedFd,
+    identity: rustix::fs::Stat,
+}
+
+#[cfg(unix)]
+impl<'a> StageDirectory<'a> {
+    fn create(parent: &'a std::os::fd::OwnedFd) -> io::Result<Self> {
+        use rustix::fs::{self, Mode, OFlags};
+        use rustix::io::Errno;
+
+        for _ in 0..64 {
+            let name = next_stage_name();
+            match fs::mkdirat(parent, &name, Mode::RWXU) {
+                Ok(()) => {}
+                Err(Errno::EXIST) => continue,
+                Err(error) => return Err(error.into()),
+            }
+            let fd = fs::openat(
+                parent,
+                &name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            let identity = fs::fstat(&fd)?;
+            if identity.st_uid != rustix::process::geteuid().as_raw()
+                || identity.st_mode & 0o077 != 0
+            {
+                return Err(invalid_destination());
+            }
+            return Ok(Self {
+                parent,
+                name,
+                fd,
+                identity,
+            });
+        }
+        Err(io::Error::from(ErrorKind::AlreadyExists))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StageDirectory<'_> {
+    fn drop(&mut self) {
+        use rustix::fs::{self, AtFlags};
+
+        let _ = fs::unlinkat(&self.fd, STAGE_FILE, AtFlags::empty());
+        if fs::statat(self.parent, &self.name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|entry| {
+            entry.st_dev == self.identity.st_dev && entry.st_ino == self.identity.st_ino
+        }) {
+            let _ = fs::unlinkat(self.parent, &self.name, AtFlags::REMOVEDIR);
+        }
+    }
+}
+
+#[cfg(unix)]
 fn publish_rel(
     parent: &Path,
     leaf: &OsStr,
     policy: PublishPolicy<'_>,
     write_output: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
-    use std::os::fd::OwnedFd;
-
-    use rustix::fs::{self, AtFlags, Mode, OFlags};
-    use rustix::io::Errno;
-
-    struct StageGuard<'a> {
-        parent: &'a OwnedFd,
-        name: String,
-        active: bool,
-    }
-
-    impl Drop for StageGuard<'_> {
-        fn drop(&mut self) {
-            if self.active {
-                let _ = fs::unlinkat(self.parent, &self.name, AtFlags::empty());
-            }
-        }
-    }
+    use rustix::fs::{self, Mode, OFlags};
 
     let parent_fd = open_unix_parent_dir(parent)?;
     validate_unix_leaf(&parent_fd, leaf, policy)?;
 
-    let (mut stage_file, mut guard) = {
-        let mut created = None;
-        for _ in 0..64 {
-            let name = next_stage_name();
-            match fs::openat(
-                &parent_fd,
-                &name,
-                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::RUSR | Mode::WUSR,
-            ) {
-                Ok(fd) => {
-                    created = Some((
-                        File::from(fd),
-                        StageGuard {
-                            parent: &parent_fd,
-                            name,
-                            active: true,
-                        },
-                    ));
-                    break;
-                }
-                Err(Errno::EXIST) => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-        created.ok_or_else(|| io::Error::from(ErrorKind::AlreadyExists))?
-    };
-
+    // A private directory keeps the staging entry stable even when other users can change the
+    // destination directory. Source operations always use the pinned staging directory handle.
+    let stage = StageDirectory::create(&parent_fd)?;
+    let mut stage_file = File::from(fs::openat(
+        &stage.fd,
+        STAGE_FILE,
+        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
     write_output(&mut stage_file)?;
     stage_file.sync_all()?;
 
@@ -224,11 +249,11 @@ fn publish_rel(
 
     let replace = matches!(policy, PublishPolicy::Atomic { force: true, .. });
     if replace {
-        fs::renameat(&parent_fd, &guard.name, &parent_fd, leaf)?;
+        fs::renameat(&stage.fd, STAGE_FILE, &parent_fd, leaf)?;
     } else {
-        commit_unix_noreplace(&parent_fd, &guard.name, leaf)?;
+        commit_unix_noreplace(&stage.fd, &parent_fd, leaf)?;
     }
-    guard.active = false;
+    drop(stage);
     let _ = fs::fsync(&parent_fd);
     Ok(())
 }
@@ -277,8 +302,8 @@ fn open_unix_parent_dir(parent: &Path) -> io::Result<std::os::fd::OwnedFd> {
 
 #[cfg(unix)]
 fn commit_unix_noreplace(
+    stage_fd: &std::os::fd::OwnedFd,
     parent_fd: &std::os::fd::OwnedFd,
-    stage_name: &str,
     leaf: &OsStr,
 ) -> io::Result<()> {
     use rustix::fs::{self, AtFlags};
@@ -298,8 +323,8 @@ fn commit_unix_noreplace(
         use rustix::io::Errno;
 
         match fs::renameat_with(
-            parent_fd,
-            stage_name,
+            stage_fd,
+            STAGE_FILE,
             parent_fd,
             leaf,
             RenameFlags::NOREPLACE,
@@ -310,8 +335,7 @@ fn commit_unix_noreplace(
         }
     }
 
-    fs::linkat(parent_fd, stage_name, parent_fd, leaf, AtFlags::empty())?;
-    let _ = fs::unlinkat(parent_fd, stage_name, AtFlags::empty());
+    fs::linkat(stage_fd, STAGE_FILE, parent_fd, leaf, AtFlags::empty())?;
     Ok(())
 }
 
@@ -336,13 +360,24 @@ mod windows_io {
         RtlNtStatusToDosError, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, OBJ_CASE_INSENSITIVE,
         STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS, UNICODE_STRING,
     };
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FileDispositionInfo, GetFileType, SetFileInformationByHandle, DELETE,
-        FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK,
-        OPEN_EXISTING, SYNCHRONIZE,
+    use windows_sys::Win32::Security::{
+        AddAccessAllowedAce, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
+        SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TokenUser, ACCESS_ALLOWED_ACE,
+        ACL, ACL_REVISION, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED,
+        TOKEN_QUERY, TOKEN_USER,
     };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FileDispositionInfo, GetFileType, GetVolumeInformationByHandleW,
+        SetFileInformationByHandle, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
+        FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK, OPEN_EXISTING,
+        SYNCHRONIZE,
+    };
+    use windows_sys::Win32::System::SystemServices::{
+        FILE_PERSISTENT_ACLS, SECURITY_DESCRIPTOR_REVISION,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
     use super::{next_stage_name, PublishPolicy};
@@ -413,11 +448,100 @@ mod windows_io {
         Ok(wide)
     }
 
+    const TOKEN_USER_WORDS: usize = (std::mem::size_of::<TOKEN_USER>()
+        + SECURITY_MAX_SID_SIZE as usize)
+        .div_ceil(std::mem::size_of::<usize>());
+    const PRIVATE_ACL_WORDS: usize = (std::mem::size_of::<ACL>()
+        + std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+        - std::mem::size_of::<u32>()
+        + SECURITY_MAX_SID_SIZE as usize)
+        .div_ceil(std::mem::size_of::<usize>());
+
+    fn private_acl() -> io::Result<[usize; PRIVATE_ACL_WORDS]> {
+        let mut token = std::ptr::null_mut();
+        // SAFETY: `token` receives an owned handle on success; the process handle is a pseudohandle.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: successful `OpenProcessToken` returned an owned kernel handle.
+        let token = unsafe { OwnedHandle::from_raw_handle(token as RawHandle) };
+        let mut user = [0usize; TOKEN_USER_WORDS];
+        let mut written = 0;
+        let mut acl = [0usize; PRIVATE_ACL_WORDS];
+        let acl_ptr = acl.as_mut_ptr().cast::<ACL>();
+        // SAFETY: both aligned arrays hold the corresponding structure plus a maximum-sized SID.
+        // `GetTokenInformation` sets the user SID pointer into the local `user` buffer on success.
+        // `AddAccessAllowedAce` copies that SID into `acl` without retaining the original pointer.
+        unsafe {
+            if GetTokenInformation(
+                token.as_raw_handle() as HANDLE,
+                TokenUser,
+                user.as_mut_ptr().cast(),
+                std::mem::size_of_val(&user) as u32,
+                &mut written,
+            ) == 0
+                || InitializeAcl(acl_ptr, std::mem::size_of_val(&acl) as u32, ACL_REVISION) == 0
+                || AddAccessAllowedAce(
+                    acl_ptr,
+                    ACL_REVISION,
+                    FILE_ALL_ACCESS,
+                    (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid,
+                ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(acl)
+    }
+
+    fn private_descriptor(acl: &[usize; PRIVATE_ACL_WORDS]) -> io::Result<SECURITY_DESCRIPTOR> {
+        let mut descriptor = SECURITY_DESCRIPTOR::default();
+        let raw = std::ptr::from_mut(&mut descriptor).cast();
+        // SAFETY: both pointers are aligned, valid for their respective structures and live
+        // through descriptor initialization. The caller keeps the ACL alive for the open call.
+        unsafe {
+            if InitializeSecurityDescriptor(raw, SECURITY_DESCRIPTOR_REVISION) == 0
+                || SetSecurityDescriptorDacl(raw, 1, acl.as_ptr().cast(), 0) == 0
+                || SetSecurityDescriptorControl(raw, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(descriptor)
+    }
+
+    fn require_persistent_acls(file: &File) -> io::Result<()> {
+        let mut flags = 0;
+        // SAFETY: `file` owns a live handle. Optional outputs other than `flags` are null.
+        if unsafe {
+            GetVolumeInformationByHandleW(
+                file.as_raw_handle() as HANDLE,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut flags,
+                std::ptr::null_mut(),
+                0,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if flags & FILE_PERSISTENT_ACLS == 0 {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "sensitive output requires a file system with persistent ACLs",
+            ));
+        }
+        Ok(())
+    }
+
     fn nt_open_relative(
         parent: &File,
         name: &[u16],
         desired_access: u32,
-        file_attributes: u32,
+        security_descriptor: *const SECURITY_DESCRIPTOR,
         share_access: u32,
         disposition: u32,
         options: u32,
@@ -433,12 +557,13 @@ mod windows_io {
             RootDirectory: parent.as_raw_handle() as HANDLE,
             ObjectName: &raw const unicode,
             Attributes: OBJ_CASE_INSENSITIVE,
-            SecurityDescriptor: std::ptr::null(),
+            SecurityDescriptor: security_descriptor,
             SecurityQualityOfService: std::ptr::null(),
         };
         let mut handle: HANDLE = std::ptr::null_mut();
         let mut iosb = IO_STATUS_BLOCK::default();
         // SAFETY: `oa`, `unicode`, `name`, `handle`, and `iosb` are valid for the call duration.
+        // The optional descriptor and its ACL storage live in the caller through this call.
         let status = unsafe {
             NtCreateFile(
                 &raw mut handle,
@@ -446,7 +571,11 @@ mod windows_io {
                 &raw const oa,
                 &raw mut iosb,
                 std::ptr::null(),
-                file_attributes,
+                if disposition == FILE_CREATE {
+                    FILE_ATTRIBUTE_NORMAL
+                } else {
+                    0
+                },
                 share_access,
                 disposition,
                 options,
@@ -539,7 +668,7 @@ mod windows_io {
                         current,
                         &wide,
                         FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE,
-                        0,
+                        std::ptr::null(),
                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                         FILE_OPEN,
                         FILE_DIRECTORY_FILE
@@ -567,7 +696,7 @@ mod windows_io {
             parent_dir,
             leaf_wide,
             FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            0,
+            std::ptr::null(),
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             FILE_OPEN,
             FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
@@ -614,7 +743,11 @@ mod windows_io {
     ) -> io::Result<()> {
         let parent_dir = open_windows_parent_dir(parent)?;
         let leaf_wide = encode_component_utf16(leaf)?;
-        validate_windows_leaf(&parent_dir, &leaf_wide, policy)
+        validate_windows_leaf(&parent_dir, &leaf_wide, policy)?;
+        if matches!(policy, PublishPolicy::CreateNewPrivate) {
+            require_persistent_acls(&parent_dir)?;
+        }
+        Ok(())
     }
 
     pub(super) fn publish_rel(
@@ -627,6 +760,17 @@ mod windows_io {
         let leaf_wide = encode_component_utf16(leaf)?;
         validate_windows_leaf(&parent_dir, &leaf_wide, policy)?;
 
+        let acl = if matches!(policy, PublishPolicy::CreateNewPrivate) {
+            require_persistent_acls(&parent_dir)?;
+            Some(private_acl()?)
+        } else {
+            None
+        };
+        let descriptor = acl.as_ref().map(private_descriptor).transpose()?;
+        let descriptor_ptr = descriptor
+            .as_ref()
+            .map_or(std::ptr::null(), std::ptr::from_ref);
+
         let mut guard = {
             let mut created = None;
             for _ in 0..64 {
@@ -636,7 +780,7 @@ mod windows_io {
                     &parent_dir,
                     &stage_wide,
                     FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE | SYNCHRONIZE,
-                    FILE_ATTRIBUTE_NORMAL,
+                    descriptor_ptr,
                     0,
                     FILE_CREATE,
                     FILE_NON_DIRECTORY_FILE
@@ -702,6 +846,89 @@ mod windows_io {
 
         guard.committed = true;
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::io::Write;
+
+        use super::*;
+        use windows_sys::Win32::Security::{
+            EqualSid, GetAce, GetFileSecurityW, GetSecurityDescriptorControl,
+            GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION,
+        };
+        use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+
+        #[test]
+        fn sensitive_output_has_only_the_current_users_protected_ace() {
+            let directory = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+            let path = directory.path().join("private-output");
+            publish_rel(
+                directory.path(),
+                OsStr::new("private-output"),
+                PublishPolicy::CreateNewPrivate,
+                |file| file.write_all(b"test data"),
+            )
+            .unwrap();
+
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            let mut descriptor = [0usize; 64];
+            let actual = descriptor.as_mut_ptr().cast();
+            let mut needed = 0;
+            let mut control = 0;
+            let mut revision = 0;
+            let mut present = 0;
+            let mut acl = std::ptr::null_mut();
+            let mut defaulted = 0;
+            let mut actual_ace = std::ptr::null_mut();
+            let mut expected_ace = std::ptr::null_mut();
+            let expected_acl = private_acl().unwrap();
+            // SAFETY: Windows writes into the aligned descriptor storage and returns pointers
+            // into that storage. Every result is checked before its output is used.
+            unsafe {
+                assert_ne!(
+                    GetFileSecurityW(
+                        wide.as_ptr(),
+                        DACL_SECURITY_INFORMATION,
+                        actual,
+                        std::mem::size_of_val(&descriptor) as u32,
+                        &mut needed
+                    ),
+                    0
+                );
+                assert_ne!(
+                    GetSecurityDescriptorControl(actual, &mut control, &mut revision),
+                    0
+                );
+                assert_ne!(control & SE_DACL_PROTECTED, 0);
+                assert_ne!(
+                    GetSecurityDescriptorDacl(actual, &mut present, &mut acl, &mut defaulted),
+                    0
+                );
+                assert_ne!(present, 0);
+                assert!(!acl.is_null());
+                assert_eq!((*acl).AceCount, 1);
+                assert_ne!(GetAce(acl, 0, &mut actual_ace), 0);
+                assert_ne!(
+                    GetAce(expected_acl.as_ptr().cast(), 0, &mut expected_ace),
+                    0
+                );
+                let actual_ace = actual_ace.cast::<ACCESS_ALLOWED_ACE>();
+                let expected_ace = expected_ace.cast::<ACCESS_ALLOWED_ACE>();
+                assert_eq!(
+                    u32::from((*actual_ace).Header.AceType),
+                    ACCESS_ALLOWED_ACE_TYPE
+                );
+                assert_eq!((*actual_ace).Mask, FILE_ALL_ACCESS);
+                assert_ne!(
+                    EqualSid(
+                        std::ptr::addr_of_mut!((*actual_ace).SidStart).cast(),
+                        std::ptr::addr_of_mut!((*expected_ace).SidStart).cast()
+                    ),
+                    0
+                );
+            }
+        }
     }
 }
 

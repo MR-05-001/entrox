@@ -416,3 +416,154 @@ fn cli_audit_regressions_validation_filters_and_decoded_container_gates() {
     let crypto_json: Value = serde_json::from_slice(&crypto_res.stdout).unwrap();
     assert_eq!(crypto_json["status"], "crypto_wall");
 }
+
+#[test]
+fn cli_phase_0_2_inspect_doctor_bench_deep_scan_and_lang() {
+    // 1. doctor --json & bench --json
+    let doc = entrox(&["doctor", "--json"]);
+    assert!(doc.status.success(), "{:?}", doc.stderr);
+    let doc_json: Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert_eq!(doc_json["command"], "doctor");
+    assert_eq!(doc_json["offline_no_egress"], false);
+    assert!(doc_json["hardening_controls"].is_object());
+    assert!(!doc_json["languages"].as_array().unwrap().is_empty());
+
+    let bench = entrox(&["bench", "--bytes", "64KiB", "--json"]);
+    assert!(bench.status.success(), "{:?}", bench.stderr);
+    let bench_json: Value = serde_json::from_slice(&bench.stdout).unwrap();
+    assert_eq!(bench_json["command"], "bench");
+    assert_eq!(bench_json["payload_bytes"], 65536);
+    assert!(bench_json["benchmarks"].as_array().unwrap().len() >= 4);
+
+    assert_eq!(entrox(&["bench", "--bytes", "100"]).status.code(), Some(2));
+
+    // 2. inspect OpenSSL Salted__ + >16 MiB file real size reporting
+    let mut salted = b"Salted__\x01\x02\x03\x04\x05\x06\x07\x08".to_vec();
+    salted.extend_from_slice(&[0x55; 16]);
+    let insp = entrox_with_stdin(&["inspect", "--json"], &salted);
+    assert!(insp.status.success(), "{:?}", insp.stderr);
+    let insp_json: Value = serde_json::from_slice(&insp.stdout).unwrap();
+    assert_eq!(insp_json["command"], "inspect");
+    assert_eq!(insp_json["openssl"]["encoding"], "raw");
+    assert_eq!(insp_json["openssl"]["salt_hex"], "0102030405060708");
+    assert_eq!(insp_json["complete"], true);
+    assert_eq!(insp_json["input_bytes_known"], true);
+    assert_eq!(insp_json["digest_scope"], "full_input");
+
+    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let big_path = dir.path().join("big.bin");
+    fs::File::create(&big_path)
+        .unwrap()
+        .set_len(17 * 1024 * 1024)
+        .unwrap();
+    let big_insp = entrox(&["inspect", "--json", "-i", big_path.to_str().unwrap()]);
+    assert!(big_insp.status.success(), "{:?}", big_insp.stderr);
+    let big_json: Value = serde_json::from_slice(&big_insp.stdout).unwrap();
+    assert_eq!(big_json["input_bytes"], 17 * 1024 * 1024);
+    assert_eq!(big_json["complete"], false);
+    assert_eq!(big_json["sampled_bytes"], 16 * 1024 * 1024);
+    assert_eq!(big_json["input_bytes_known"], true);
+    assert_eq!(big_json["digest_scope"], "prefix");
+
+    // 3. analyze --lang fr & auto --lang es
+    let fr = "L'analyse automatique des données permet de reconnaître les textes français avec une grande précision.";
+    let an_fr = entrox_with_stdin(&["analyze", "--lang", "fr", "--json"], fr.as_bytes());
+    assert!(an_fr.status.success(), "{:?}", an_fr.stderr);
+    let an_json: Value = serde_json::from_slice(&an_fr.stdout).unwrap();
+    assert_eq!(an_json["terminal"]["language"], "fr");
+
+    assert_eq!(
+        entrox_with_stdin(&["analyze", "--lang", "zz"], fr.as_bytes())
+            .status
+            .code(),
+        Some(2)
+    );
+
+    let es = b"El an\xc3\xa1lisis autom\xc3\xa1tico permite detectar mensajes ocultos en espa\xc3\xb1ol sin errores ni falsos positivos.";
+    let es_b64 = encode_layer("base64", Direction::Encode, None, es);
+    let auto_es = entrox_with_stdin(
+        &["auto", "--lang", "es", "--json", "--timeout", "0"],
+        &es_b64,
+    );
+    assert_eq!(auto_es.status.code(), Some(0));
+    let es_json: Value = serde_json::from_slice(&auto_es.stdout).unwrap();
+    assert_eq!(es_json["status"], "solved");
+
+    // 4. auto --deep recovers monoalphabetic substitution
+    let sub_plain = b"When security teams inspect suspicious payloads inside archived logs they carefully check statistical patterns, language structure, and deterministic file signatures before concluding whether hidden prose lies underneath the obfuscated symbols and repeated words.";
+    let sub_ct = encode_layer(
+        "substitution",
+        Direction::Encode,
+        Some("key=QWERTYUIOPASDFGHJKLZXCVBNM"),
+        sub_plain,
+    );
+    let deep_res = entrox_with_stdin(&["auto", "--deep", "--json", "--timeout", "0"], &sub_ct);
+    assert_eq!(deep_res.status.code(), Some(0));
+    let deep_json: Value = serde_json::from_slice(&deep_res.stdout).unwrap();
+    assert_eq!(deep_json["status"], "solved");
+    assert_eq!(deep_json["results"][0]["chain"][0]["op"], "substitution");
+
+    // 5. auto --scan --json extracts embedded CTF/Base64/JWT tokens cleanly
+    let embedded_b64 = encode_layer(
+        "base64",
+        Direction::Encode,
+        None,
+        b"Hidden payload revealed cleanly by the linear scanner!",
+    );
+    let log_data = format!(
+        "INFO Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln\nflag{{{}}}\n",
+        std::str::from_utf8(&embedded_b64).unwrap()
+    );
+    let scan_res = entrox_with_stdin(
+        &["auto", "--scan", "--json", "--timeout", "0"],
+        log_data.as_bytes(),
+    );
+    assert_eq!(scan_res.status.code(), Some(0));
+    let scan_json: Value = serde_json::from_slice(&scan_res.stdout).unwrap();
+    let findings = scan_json["scan"]["findings"].as_array().unwrap();
+    assert!(findings.iter().any(|f| f["kind"] == "jwt"));
+    assert!(findings
+        .iter()
+        .any(|f| f["kind"] == "ctf_flag" && f["peeled_status"] == "solved"));
+}
+
+#[test]
+fn inspect_handles_exact_and_partial_limits() {
+    let exact = entrox_with_stdin(&["inspect", "--max-input-bytes", "3", "--json"], b"abc");
+    let exact_json: Value = serde_json::from_slice(&exact.stdout).unwrap();
+    assert_eq!(exact.status.code(), Some(0));
+    assert_eq!(exact_json["input_bytes"], 3);
+    assert_eq!(exact_json["digest_scope"], "full_input");
+
+    let over = entrox_with_stdin(&["inspect", "--max-input-bytes", "3", "--json"], b"abcd");
+    assert_eq!(over.status.code(), Some(6));
+    let invalid = entrox(&["inspect", "--max-input-bytes", "67108865", "--json"]);
+    assert_eq!(invalid.status.code(), Some(2));
+
+    let prefix = vec![0; 16 * 1024 * 1024];
+    let partial = entrox_with_stdin(&["inspect", "--json"], &prefix);
+    assert_eq!(partial.status.code(), Some(0));
+    let partial_json: Value = serde_json::from_slice(&partial.stdout).unwrap();
+    assert_eq!(partial_json["complete"], false);
+    assert_eq!(partial_json["input_bytes_known"], false);
+    assert_eq!(partial_json["input_bytes"], prefix.len());
+    assert_eq!(partial_json["digest_scope"], "prefix");
+}
+
+#[test]
+fn scan_only_success_has_an_explicit_result_even_in_quiet_mode() {
+    let data = b"\x00\xff\x00\xff flag{example_fixture}\x00\xff\x00\xff";
+    let json = entrox_with_stdin(&["auto", "--scan", "--json", "--timeout", "0"], data);
+    assert_eq!(json.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(report["status"], "scan_only");
+    assert!(matches!(
+        report["solver_status"].as_str(),
+        Some("ambiguous" | "no_solution")
+    ));
+
+    let quiet = entrox_with_stdin(&["auto", "--scan", "--quiet", "--timeout", "0"], data);
+    assert_eq!(quiet.status.code(), Some(0));
+    assert!(quiet.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&quiet.stderr).contains("status=scan_only"));
+}

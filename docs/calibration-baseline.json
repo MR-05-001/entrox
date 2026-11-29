@@ -13,14 +13,18 @@
     "multiple_cmp_k": 0.03,
     "ambiguity_margin": 0.03
   },
-  "train_total": 507,
-  "train_passed": 506,
-  "eval_total": 510,
-  "eval_passed": 508,
+  "train_total": 511,
+  "train_passed": 511,
+  "eval_total": 519,
+  "eval_passed": 519,
   "random_negatives_total": 1000,
-  "random_false_positives": 3,
-  "random_false_positive_rate": 0.003,
+  "random_false_positives": 0,
+  "random_false_positive_rate": 0.0,
   "families": {
+    "affine": {
+      "total": 1,
+      "passed": 1
+    },
     "base32": {
       "total": 2,
       "passed": 2
@@ -49,13 +53,37 @@
       "total": 1,
       "passed": 1
     },
+    "negative_latin_gibberish": {
+      "total": 1,
+      "passed": 1
+    },
+    "negative_utf16_b64": {
+      "total": 1,
+      "passed": 1
+    },
+    "non_english_latin": {
+      "total": 3,
+      "passed": 3
+    },
+    "non_latin_unicode": {
+      "total": 3,
+      "passed": 3
+    },
     "plain_text": {
       "total": 2,
       "passed": 2
     },
+    "railfence": {
+      "total": 1,
+      "passed": 1
+    },
     "random_negative": {
       "total": 1000,
-      "passed": 997
+      "passed": 1000
+    },
+    "repeating_xor": {
+      "total": 2,
+      "passed": 2
     },
     "short_input": {
       "total": 1,
@@ -64,6 +92,10 @@
     "structured": {
       "total": 2,
       "passed": 2
+    },
+    "vigenere": {
+      "total": 1,
+      "passed": 1
     },
     "xor_single": {
       "total": 2,

@@ -158,3 +158,46 @@ fn rejects_classical_recipe_stages_until_supported() {
     assert_eq!(result.status.code(), Some(2));
     assert!(result.stdout.is_empty());
 }
+
+#[test]
+fn cli_tier2_classical_round_trips_and_rejects_bad_params() {
+    let sample = b"Classical ciphers preserve framing while scrambling symbols 123!";
+    for (algo, param) in [
+        ("repeating-xor", "key=ICE"),
+        ("repeating-xor", "key=hex:494345"),
+        ("vigenere", "key=LEMON"),
+        ("beaufort", "key=SECRET"),
+        ("affine", "key=5,8"),
+        ("railfence", "rails=4"),
+        ("bitrotate", "bits=3"),
+        ("substitution", "key=QWERTYUIOPASDFGHJKLZXCVBNM"),
+    ] {
+        let enc = run(&["encode", "-a", algo, "-p", param], sample);
+        assert!(enc.status.success(), "{algo} ({param}): {:?}", enc.stderr);
+        let dec = run(&["decode", "-a", algo, "-p", param], &enc.stdout);
+        assert!(dec.status.success(), "{algo} ({param}): {:?}", dec.stderr);
+        assert_eq!(dec.stdout, sample, "{algo} ({param})");
+    }
+
+    for bad in [
+        ["encode", "-a", "affine", "-p", "key=2,3"].as_slice(),
+        ["encode", "-a", "vigenere", "-p", "key=123"].as_slice(),
+        ["encode", "-a", "beaufort", "-p", "key="].as_slice(),
+        ["encode", "-a", "railfence", "-p", "rails=1"].as_slice(),
+        ["encode", "-a", "railfence", "-p", "rails=65"].as_slice(),
+        ["encode", "-a", "bitrotate", "-p", "bits=8"].as_slice(),
+        ["encode", "-a", "substitution", "-p", "key=ABC"].as_slice(),
+        [
+            "encode",
+            "-a",
+            "substitution",
+            "-p",
+            "key=AAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ]
+        .as_slice(),
+    ] {
+        let res = run(bad, b"hello");
+        assert_eq!(res.status.code(), Some(2), "{bad:?}");
+        assert!(res.stdout.is_empty());
+    }
+}

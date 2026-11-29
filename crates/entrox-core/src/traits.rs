@@ -60,7 +60,19 @@ impl ManualOperation for Operation {
         direction: Direction,
         parameter: Option<&str>,
     ) -> Result<Execution, EntroxError> {
-        if !matches!(self, Self::Caesar | Self::Xor) && parameter.is_some() {
+        let expects_param = matches!(
+            self,
+            Self::Affine
+                | Self::Beaufort
+                | Self::Bitrotate
+                | Self::Caesar
+                | Self::Railfence
+                | Self::RepeatingXor
+                | Self::Substitution
+                | Self::Vigenere
+                | Self::Xor
+        );
+        if !expects_param && parameter.is_some() {
             return Err(EntroxError::Usage(
                 "operation does not accept a parameter; see explain",
             ));
@@ -74,20 +86,83 @@ impl ManualOperation for Operation {
             return Err(direction.unsupported());
         }
         let parameter = match self {
-            Self::Caesar => parameter
-                .and_then(|value| value.strip_prefix("shift="))
-                .and_then(decimal_byte)
-                .filter(|&shift| shift < 26)
-                .ok_or(EntroxError::Usage(
-                    "caesar requires -p shift=N with N from 0 to 25",
-                ))?,
-            Self::Xor => parameter
-                .and_then(|value| value.strip_prefix("key="))
-                .and_then(xor_byte)
-                .ok_or(EntroxError::Usage(
-                    "xor requires -p key=N (0 to 255 or 0xNN)",
-                ))?,
-            _ => 0,
+            Self::Caesar => OperationParam::Byte(
+                parameter
+                    .and_then(|value| value.strip_prefix("shift="))
+                    .and_then(decimal_byte)
+                    .filter(|&shift| shift < 26)
+                    .ok_or(EntroxError::Usage(
+                        "caesar requires -p shift=N with N from 0 to 25",
+                    ))?,
+            ),
+            Self::Xor => OperationParam::Byte(
+                parameter
+                    .and_then(|value| value.strip_prefix("key="))
+                    .and_then(xor_byte)
+                    .ok_or(EntroxError::Usage(
+                        "xor requires -p key=N (0 to 255 or 0xNN)",
+                    ))?,
+            ),
+            Self::RepeatingXor => OperationParam::Bytes(
+                parameter
+                    .and_then(|value| value.strip_prefix("key="))
+                    .and_then(repeating_xor_key)
+                    .ok_or(EntroxError::Usage(
+                        "repeating-xor requires -p key=VALUE (1 to 256 bytes or hex:HEXBYTES)",
+                    ))?,
+            ),
+            Self::Vigenere => OperationParam::Bytes(
+                parameter
+                    .and_then(|value| value.strip_prefix("key="))
+                    .and_then(letter_key)
+                    .ok_or(EntroxError::Usage(
+                        "vigenere requires -p key=LETTERS (1 to 256 ASCII letters)",
+                    ))?,
+            ),
+            Self::Beaufort => OperationParam::Bytes(
+                parameter
+                    .and_then(|value| value.strip_prefix("key="))
+                    .and_then(letter_key)
+                    .ok_or(EntroxError::Usage(
+                        "beaufort requires -p key=LETTERS (1 to 256 ASCII letters)",
+                    ))?,
+            ),
+            Self::Affine => {
+                let (a, b) = parameter
+                    .and_then(|value| value.strip_prefix("key="))
+                    .and_then(affine_key)
+                    .ok_or(EntroxError::Usage(
+                        "affine requires -p key=A,B with A coprime to 26 and B from 0 to 25",
+                    ))?;
+                OperationParam::Affine { a, b }
+            }
+            Self::Railfence => OperationParam::Byte(
+                parameter
+                    .and_then(|value| value.strip_prefix("rails="))
+                    .and_then(decimal_byte)
+                    .filter(|&r| (2..=classical::MAX_RAILFENCE_RAILS).contains(&r))
+                    .ok_or(EntroxError::Usage(
+                        "railfence requires -p rails=N with N from 2 to 64",
+                    ))?,
+            ),
+            Self::Bitrotate => OperationParam::Byte(
+                parameter
+                    .and_then(|value| value.strip_prefix("bits="))
+                    .and_then(decimal_byte)
+                    .filter(|&bits| (1..=7).contains(&bits))
+                    .ok_or(EntroxError::Usage(
+                        "bitrotate requires -p bits=N with N from 1 to 7",
+                    ))?,
+            ),
+            Self::Substitution => OperationParam::Substitution(
+                parameter
+                    .and_then(|value| value.strip_prefix("key="))
+                    .and_then(substitution_key)
+                    .ok_or(EntroxError::Usage(
+                        "substitution requires -p key=26_UNIQUE_LETTERS",
+                    ))?,
+            ),
+            _ => OperationParam::None,
         };
         Ok(Execution {
             operation: *self,
@@ -97,12 +172,20 @@ impl ManualOperation for Operation {
     }
 }
 
+enum OperationParam {
+    None,
+    Byte(u8),
+    Bytes(Vec<u8>),
+    Affine { a: u8, b: u8 },
+    Substitution([u8; 26]),
+}
+
 /// A validated direction and parameters for a registered manual operation.
 /// Base58 and reverse still buffer internally under their own input limits.
 pub struct Execution {
     operation: Operation,
     direction: Direction,
-    parameter: u8,
+    parameter: OperationParam,
 }
 
 impl Execution {
@@ -163,6 +246,20 @@ impl Execution {
         }
 
         match self.operation {
+            Affine => {
+                let OperationParam::Affine { a, b } = self.parameter else {
+                    unreachable!("validated affine params")
+                };
+                classical::apply(
+                    classical::Transform::Affine {
+                        a,
+                        b,
+                        decode: self.direction == Direction::Decode,
+                    },
+                    input,
+                    output,
+                )
+            }
             Ascii => codec!(text_codec, Format::Ascii),
             Ascii85 => codec!(ascii85_codec),
             Atbash => classical::apply(classical::Transform::Atbash, input, output),
@@ -171,9 +268,34 @@ impl Execution {
             Base58 => codec!(base58_codec),
             Base64 => codec!(base64_codec, base64_codec::Variant::Standard),
             Base64Url => codec!(base64_codec, base64_codec::Variant::UrlSafe),
+            Beaufort => {
+                let OperationParam::Bytes(key) = &self.parameter else {
+                    unreachable!("validated beaufort key")
+                };
+                classical::apply_keyed_stream(
+                    classical::StreamCipherKind::Beaufort,
+                    key,
+                    input,
+                    output,
+                )
+            }
             Binary => codec!(binary_codec),
+            Bitrotate => {
+                let OperationParam::Byte(bits) = self.parameter else {
+                    unreachable!("validated bits param")
+                };
+                let delta = if self.direction == Direction::Encode {
+                    bits as i8
+                } else {
+                    -(bits as i8)
+                };
+                classical::apply(classical::Transform::BitRotate(delta), input, output)
+            }
             Caesar => {
-                let shift = self.parameter as i8;
+                let OperationParam::Byte(param) = self.parameter else {
+                    unreachable!("validated caesar shift")
+                };
+                let shift = param as i8;
                 let shift = if self.direction == Direction::Encode {
                     shift
                 } else {
@@ -198,19 +320,65 @@ impl Execution {
             Hex => codec!(hex_codec),
             Html => codec!(html_codec),
             Morse => codec!(morse_codec),
+            Railfence => {
+                let OperationParam::Byte(rails) = self.parameter else {
+                    unreachable!("validated rails param")
+                };
+                classical::railfence(rails, self.direction == Direction::Decode, input, output)
+            }
+            RepeatingXor => {
+                let OperationParam::Bytes(key) = &self.parameter else {
+                    unreachable!("validated repeating-xor key")
+                };
+                classical::apply_keyed_stream(
+                    classical::StreamCipherKind::RepeatingXor,
+                    key,
+                    input,
+                    output,
+                )
+            }
             Reverse => classical::reverse(input, output),
             Rot13 => classical::apply(classical::Transform::Rot13, input, output),
             Rot18 => classical::apply(classical::Transform::Rot18, input, output),
             Rot47 => classical::apply(classical::Transform::Rot47, input, output),
             Rot5 => classical::apply(classical::Transform::Rot5, input, output),
+            Substitution => {
+                let OperationParam::Substitution(table) = self.parameter else {
+                    unreachable!("validated substitution key")
+                };
+                classical::apply_substitution(
+                    &table,
+                    self.direction == Direction::Decode,
+                    input,
+                    output,
+                )
+            }
             Url => codec!(url_codec),
             Utf16Be => codec!(text_codec, Format::Utf16(ByteOrder::Big)),
             Utf16Le => codec!(text_codec, Format::Utf16(ByteOrder::Little)),
             Utf32Be => codec!(text_codec, Format::Utf32(ByteOrder::Big)),
             Utf32Le => codec!(text_codec, Format::Utf32(ByteOrder::Little)),
             Utf8 => codec!(text_codec, Format::Utf8),
-            Xor => classical::apply(classical::Transform::Xor(self.parameter), input, output),
-            Age | Entx => {
+            Vigenere => {
+                let OperationParam::Bytes(key) = &self.parameter else {
+                    unreachable!("validated vigenere key")
+                };
+                classical::apply_keyed_stream(
+                    classical::StreamCipherKind::Vigenere {
+                        decode: self.direction == Direction::Decode,
+                    },
+                    key,
+                    input,
+                    output,
+                )
+            }
+            Xor => {
+                let OperationParam::Byte(key) = self.parameter else {
+                    unreachable!("validated xor key")
+                };
+                classical::apply(classical::Transform::Xor(key), input, output)
+            }
+            Age | Entx | Fernet => {
                 unreachable!("envelope operations require encrypt or decrypt dispatch")
             }
             Blake3 | Crc32 | Md5 | Sha256 | Sha512 => {
@@ -239,4 +407,76 @@ fn xor_byte(value: &str) -> Option<u8> {
         Some(_) => None,
         None => decimal_byte(value),
     }
+}
+
+fn repeating_xor_key(value: &str) -> Option<Vec<u8>> {
+    let bytes = if let Some(hex) = value
+        .strip_prefix("hex:")
+        .or_else(|| value.strip_prefix("0x"))
+    {
+        if hex.is_empty()
+            || !hex.len().is_multiple_of(2)
+            || hex.len() / 2 > classical::MAX_KEY_BYTES
+            || !hex.as_bytes().iter().all(u8::is_ascii_hexdigit)
+        {
+            return None;
+        }
+        hex.as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+            .collect::<Option<Vec<u8>>>()?
+    } else {
+        if value.is_empty() || value.len() > classical::MAX_KEY_BYTES {
+            return None;
+        }
+        value.as_bytes().to_vec()
+    };
+    Some(bytes)
+}
+
+fn letter_key(value: &str) -> Option<Vec<u8>> {
+    if value.is_empty()
+        || value.len() > classical::MAX_KEY_BYTES
+        || !value.as_bytes().iter().all(u8::is_ascii_alphabetic)
+    {
+        return None;
+    }
+    Some(
+        value
+            .as_bytes()
+            .iter()
+            .map(|b| b.to_ascii_uppercase() - b'A')
+            .collect(),
+    )
+}
+
+fn affine_key(value: &str) -> Option<(u8, u8)> {
+    let (a_str, b_str) = value.split_once(',')?;
+    let a = decimal_byte(a_str)?;
+    let b = decimal_byte(b_str)?;
+    classical::affine_inv(a)?;
+    if b >= 26 {
+        return None;
+    }
+    Some((a, b))
+}
+
+fn substitution_key(value: &str) -> Option<[u8; 26]> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 26 || !bytes.iter().all(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let mut table = [0u8; 26];
+    let mut seen = [false; 26];
+    for (idx, &ch) in bytes.iter().enumerate() {
+        let mapped = ch.to_ascii_uppercase() - b'A';
+        if seen[usize::from(mapped)] {
+            return None;
+        }
+        seen[usize::from(mapped)] = true;
+        table[idx] = mapped;
+    }
+    Some(table)
 }

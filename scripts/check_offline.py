@@ -4,6 +4,7 @@ import argparse
 import base64
 import gzip
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -145,6 +146,22 @@ def main():
         )
         require(entx_pt == data, f"unexpected entx decrypt output: {entx_pt!r}")
 
+        fernet_key = directory / "fernet.key"
+        trace_cli(binary, directory, ["keygen", "-a", "fernet", "-o", str(fernet_key)])
+        fernet_token = trace_cli(
+            binary, directory, ["encrypt", "--envelope", "fernet", "--key-file", str(fernet_key)], data,
+        )
+        fernet_pt = trace_cli(
+            binary, directory, ["decrypt", "--envelope", "fernet", "--key-file", str(fernet_key)], fernet_token,
+        )
+        require(fernet_pt == data, "unexpected Fernet round trip output")
+        inspect = json.loads(trace_cli(binary, directory, ["inspect", "--json"], fernet_token))
+        require(inspect["fernet"]["version"] == 0x80, "missing Fernet inspection metadata")
+        doctor = json.loads(trace_cli(binary, directory, ["doctor", "--json"]))
+        require(doctor["command"] == "doctor", "unexpected doctor output")
+        bench = json.loads(trace_cli(binary, directory, ["bench", "--bytes", "1024", "--json"]))
+        require(bench["payload_bytes"] == 1024, "unexpected bench output")
+
         auto_plain = (
             b"Security teams inspect unknown network captures and configuration payloads "
             b"every morning to verify decoded fields."
@@ -154,6 +171,11 @@ def main():
         require(b'"schema_version": 1' in analyze_out, "unexpected analyze --json output")
         auto_out = trace_cli(binary, directory, ["auto", "-q"], auto_layered)
         require(auto_out == auto_plain, f"unexpected auto -q output: {auto_out!r}")
+        scan = json.loads(trace_cli(
+            binary, directory, ["auto", "--scan", "--json", "--timeout", "0"],
+            b"INFO flag{offline_validation_sample}\n",
+        ))
+        require(any(f["kind"] == "ctf_flag" for f in scan["scan"]["findings"]), "missing scan finding")
         manual_out = trace_cli(binary, directory, ["manual", "--no-pager", "auto"])
         require(b"ENTROX-AUTO(1)" in manual_out, "unexpected manual auto output")
 

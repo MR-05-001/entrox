@@ -2,6 +2,7 @@ use std::sync::OnceLock;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 
+use crate::intel::langs::{evaluate_text, TextEvaluation};
 use crate::intel::stats::{analyze_bytes, detect_format, ByteStats};
 use crate::intel::{CalibratedConfig, ChainStep, DetectedFormat};
 
@@ -1596,6 +1597,9 @@ pub struct TerminalScore {
     pub s_stat: f64,
     pub s_stat_adj: f64,
     pub dict_coverage: f64,
+    pub language: Option<&'static str>,
+    pub script: &'static str,
+    pub text_reason: Option<String>,
     pub stats: ByteStats,
     pub format: DetectedFormat,
 }
@@ -1678,6 +1682,16 @@ pub fn score_terminal(
     complete: bool,
     cfg: &CalibratedConfig,
 ) -> TerminalScore {
+    score_terminal_with_langs(data, tail, complete, cfg, &[])
+}
+
+pub fn score_terminal_with_langs(
+    data: &[u8],
+    tail: Option<&[u8]>,
+    complete: bool,
+    cfg: &CalibratedConfig,
+    langs: &[String],
+) -> TerminalScore {
     let stats = analyze_bytes(data);
     let format = detect_format(data, tail, complete);
     if data.is_empty() {
@@ -1687,19 +1701,66 @@ pub fn score_terminal(
             s_stat: 0.0,
             s_stat_adj: 0.0,
             dict_coverage: 0.0,
+            language: None,
+            script: "empty",
+            text_reason: None,
             stats,
             format,
         };
     }
 
-    let (dict_coverage, avg_word_len) = if stats.utf8_valid && stats.letter_count >= 3 {
+    let allow_en = langs.is_empty() || langs.iter().any(|l| l == "en");
+    let (dict_coverage, avg_word_len) = if allow_en && stats.utf8_valid && stats.letter_count >= 3 {
         dictionary_coverage(data)
     } else {
         (0.0, 0.0)
     };
 
-    let s_det = deterministic_score(&stats, &format, dict_coverage, avg_word_len, cfg);
-    let s_stat = statistical_score(&stats, dict_coverage);
+    let en_det = deterministic_score(&stats, &format, dict_coverage, avg_word_len, cfg);
+    let text_eval = if en_det < 0.75
+        && format.magic.is_none()
+        && format.structured.is_none()
+        && format.encrypted.is_none()
+        && format.unsupported_container.is_none()
+        && stats.utf8_valid
+    {
+        evaluate_text(data, langs, stats.looks_encoded_blob)
+    } else {
+        TextEvaluation::default()
+    };
+
+    let (language, script, text_reason, s_det, stat_override) = if en_det >= 0.75 {
+        let lang = if format.magic.is_none()
+            && format.structured.is_none()
+            && dict_coverage >= cfg.dict_cov_min
+        {
+            Some("en")
+        } else {
+            None
+        };
+        (lang, "Latin", None, en_det, None)
+    } else if text_eval.det_score > 0.0 {
+        (
+            text_eval.language,
+            text_eval.script,
+            text_eval.reason,
+            en_det.max(text_eval.det_score),
+            Some(text_eval.stat_score),
+        )
+    } else {
+        (
+            None,
+            if stats.utf8_valid { "Latin" } else { "binary" },
+            None,
+            en_det,
+            None,
+        )
+    };
+
+    let mut s_stat = statistical_score(&stats, dict_coverage);
+    if let Some(ov) = stat_override {
+        s_stat = s_stat.max(ov);
+    }
     let n = data.len() as f64;
     let alpha = 1.0 - (-n / cfg.shrink_n).exp();
     let s_stat_adj = alpha * s_stat + (1.0 - alpha) * 0.50;
@@ -1727,6 +1788,9 @@ pub fn score_terminal(
         s_stat,
         s_stat_adj,
         dict_coverage,
+        language,
+        script,
+        text_reason,
         stats,
         format,
     }
@@ -1743,7 +1807,13 @@ fn deterministic_score(
         return 0.0;
     }
     if let Some(magic) = &format.magic {
-        if magic.contains("PNG") || magic.contains("PDF") {
+        if matches!(
+            magic.as_str(),
+            "PNG image header (incomplete)" | "PDF header"
+        ) {
+            return 0.55;
+        }
+        if matches!(magic.as_str(), "PNG image" | "PDF document") {
             return 0.98;
         }
         return 0.95;
@@ -1838,7 +1908,7 @@ pub fn apply_search_space_penalty(
     if search_space_bits <= 0.0 {
         return raw_score.clamp(0.0, 1.0);
     }
-    let denom = ((input_len + 1) as f64).log2().max(1.0);
+    let denom = (input_len as f64 + 1.0).log2().max(1.0);
     let penalty = cfg.multiple_cmp_k * search_space_bits / denom;
     (raw_score - penalty).clamp(0.0, 1.0)
 }
@@ -1862,8 +1932,16 @@ pub fn weak_layer_confidence(gain: f64) -> f64 {
     (gain / 0.5).clamp(0.05, 1.0)
 }
 
-/// Held-out verification score for Tier-1 classical cracks (`§7.4` overfit guard).
+/// Held-out verification score for classical cracks (`§7.4` overfit guard).
 pub fn holdout_text_quality(data: &[u8], cfg: &CalibratedConfig) -> Option<f64> {
+    holdout_text_quality_with_langs(data, cfg, &[])
+}
+
+pub fn holdout_text_quality_with_langs(
+    data: &[u8],
+    cfg: &CalibratedConfig,
+    langs: &[String],
+) -> Option<f64> {
     if data.len() < 16 {
         return None;
     }
@@ -1880,6 +1958,6 @@ pub fn holdout_text_quality(data: &[u8], cfg: &CalibratedConfig) -> Option<f64> 
         }
     }
     let second_half = &data[half..];
-    let term = score_terminal(second_half, None, true, cfg);
+    let term = score_terminal_with_langs(second_half, None, true, cfg, langs);
     Some(term.total)
 }

@@ -21,6 +21,7 @@ fn lists_only_available_operations_in_order() {
     assert_eq!(
         ids,
         [
+            "affine",
             "age",
             "ascii",
             "ascii85",
@@ -30,18 +31,23 @@ fn lists_only_available_operations_in_order() {
             "base58",
             "base64",
             "base64url",
+            "beaufort",
             "binary",
+            "bitrotate",
             "blake3",
             "caesar",
             "crc32",
             "decimal",
             "deflate",
             "entx",
+            "fernet",
             "gzip",
             "hex",
             "html",
             "md5",
             "morse",
+            "railfence",
+            "repeating-xor",
             "reverse",
             "rot13",
             "rot18",
@@ -49,12 +55,14 @@ fn lists_only_available_operations_in_order() {
             "rot5",
             "sha256",
             "sha512",
+            "substitution",
             "url",
             "utf16be",
             "utf16le",
             "utf32be",
             "utf32le",
             "utf8",
+            "vigenere",
             "xor",
             "zlib",
         ]
@@ -64,14 +72,28 @@ fn lists_only_available_operations_in_order() {
 #[test]
 fn catalogs_classical_substitutions_as_reversible_not_encryption() {
     for name in [
-        "atbash", "caesar", "reverse", "rot5", "rot13", "rot18", "rot47", "xor",
+        "affine",
+        "atbash",
+        "beaufort",
+        "bitrotate",
+        "caesar",
+        "railfence",
+        "repeating-xor",
+        "reverse",
+        "rot5",
+        "rot13",
+        "rot18",
+        "rot47",
+        "substitution",
+        "vigenere",
+        "xor",
     ] {
         let result = entrox(&["explain", name]);
         assert!(result.status.success(), "{:?}", result.stderr);
         let text = std::str::from_utf8(&result.stdout).unwrap();
         assert!(text.starts_with(&format!("{name} (classical):")));
         assert!(text.contains("Not secure encryption."));
-        let access = if name == "reverse" {
+        let access = if matches!(name, "reverse" | "railfence") {
             "non-streaming"
         } else {
             "streaming"
@@ -79,7 +101,13 @@ fn catalogs_classical_substitutions_as_reversible_not_encryption() {
         assert!(text.contains(&format!("encode: bytes -> bytes ({access}, neutral)")));
         assert!(text.contains(&format!("decode: bytes -> bytes ({access}, neutral)")));
         match name {
+            "affine" => assert!(text.contains("-p key=A,B")),
+            "beaufort" | "vigenere" => assert!(text.contains("-p key=LETTERS")),
+            "bitrotate" => assert!(text.contains("-p bits=N")),
             "caesar" => assert!(text.contains("-p shift=N (0 to 25)")),
+            "railfence" => assert!(text.contains("-p rails=N")),
+            "repeating-xor" => assert!(text.contains("-p key=TEXT")),
+            "substitution" => assert!(text.contains("-p key=26_UNIQUE_LETTERS")),
             "xor" => assert!(text.contains("-p key=N")),
             "reverse" => assert!(text.contains("16 MiB")),
             _ => {}
@@ -288,6 +316,14 @@ fn explains_canonical_names_and_aliases() {
     assert!(text.contains("encrypt: bytes -> ENTX ciphertext (streaming, recommended)"));
     let entx_alias = entrox(&["explain", "entx-v1"]);
     assert_eq!(entx_alias.stdout, entx.stdout);
+
+    let fernet = entrox(&["explain", "fernet"]);
+    assert!(fernet.status.success());
+    let text = std::str::from_utf8(&fernet.stdout).unwrap();
+    assert!(text.contains("(envelope)"));
+    assert!(text.contains("HMAC-SHA256"));
+    assert!(text.contains("encrypt: bytes -> Fernet token (non-streaming, recommended)"));
+    assert!(text.contains("decrypt: Fernet token -> bytes (non-streaming, recommended)"));
 }
 
 #[test]

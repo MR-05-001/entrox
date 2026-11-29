@@ -11,7 +11,7 @@ use entrox_core::intel::solver::{
 };
 use entrox_core::intel::stats::{analyze_bytes, detect_format};
 use entrox_core::intel::{
-    AnalysisStatus, BudgetLedger, CalibratedConfig, EncryptedKind, OutputKind,
+    AnalysisStatus, BudgetLedger, CalibratedConfig, ChainStep, EncryptedKind, OutputKind,
 };
 use entrox_core::registry::Operation;
 use entrox_core::traits::{Direction, Execution};
@@ -111,10 +111,40 @@ fn t15_magic_and_structured_format_detection() {
     let pem_fmt = detect_format(pem, None, true);
     assert_eq!(pem_fmt.structured, Some("pem"));
 
+    let xml = b"<report><status>ok</status></report>";
+    assert_eq!(detect_format(xml, None, true).structured, Some("xml"));
+    let mismatched_xml = b"<report><status>ok</report>";
+    assert_eq!(detect_format(mismatched_xml, None, true).structured, None);
+
     let b64_png = apply_step("base64", Direction::Encode, None, png);
     let sampled = SampledInput::from_bytes(&b64_png);
     let report = analyze_sampled(&sampled, &CalibratedConfig::default());
     assert!(report.candidate_hints.iter().any(|h| h == "base64"));
+}
+
+#[test]
+fn replay_enforces_one_expansion_limit_across_transform_stages() {
+    let plaintext = b"small example";
+    let inner = apply_step("base64", Direction::Encode, None, plaintext);
+    let input = apply_step("base64", Direction::Encode, None, &inner);
+    let chain = [
+        ChainStep::new(Operation::Base64, Direction::Decode, None, 1.0),
+        ChainStep::new(Operation::Base64, Direction::Decode, None, 1.0),
+    ];
+    let mut sampled = SampledInput::from_bytes(&input);
+    let ledger = BudgetLedger::new(16 * 1024 * 1024, 2, None);
+    let limit = (inner.len() + plaintext.len()) as u64;
+    let mut output = Vec::new();
+    sampled
+        .replay_chain(&chain, limit, &ledger, &mut output)
+        .unwrap();
+    assert_eq!(output, plaintext);
+
+    let result = sampled.replay_chain(&chain, limit - 1, &ledger, std::io::sink());
+    assert!(matches!(
+        result,
+        Err(EntroxError::Guardrail(Guardrail::ExpansionBudget))
+    ));
 }
 
 #[test]
@@ -311,6 +341,10 @@ fn t21_single_byte_xor_and_layered_xor() {
 
 #[test]
 fn t22_large_streaming_tail_corruption_and_file_mutation_guard() {
+    let opts = SolverOptions {
+        timeout: None,
+        ..SolverOptions::default()
+    };
     // > 64 KiB spooled input succeeds end-to-end
     let mut big_plain = Vec::with_capacity(96 * 1024);
     while big_plain.len() < 96 * 1024 {
@@ -323,12 +357,7 @@ fn t22_large_streaming_tail_corruption_and_file_mutation_guard() {
     let mut spooled = SampledInput::from_reader(b64_big.as_slice(), None).unwrap();
     assert!(!spooled.windows.complete_in_prefix);
     let mut decoded_big = Vec::new();
-    let outcome = solve_auto(
-        &mut spooled,
-        &SolverOptions::default(),
-        Some(&mut decoded_big),
-    )
-    .unwrap();
+    let outcome = solve_auto(&mut spooled, &opts, Some(&mut decoded_big)).unwrap();
     assert_eq!(
         outcome.status,
         AnalysisStatus::Solved,
@@ -348,7 +377,7 @@ fn t22_large_streaming_tail_corruption_and_file_mutation_guard() {
     let mut corrupt = b64_big.clone();
     corrupt.extend_from_slice(b"!!!!CORRUPT_TAIL!!!!");
     let mut s_corrupt = SampledInput::from_reader(corrupt.as_slice(), None).unwrap();
-    let res_corrupt = solve_auto(&mut s_corrupt, &SolverOptions::default(), None).unwrap();
+    let res_corrupt = solve_auto(&mut s_corrupt, &opts, None).unwrap();
     assert_ne!(res_corrupt.status, AnalysisStatus::Solved);
 
     // Regular >64 KiB file mutated between scan and full-stream replay MUST error cleanly (§7.1)
@@ -365,8 +394,7 @@ fn t22_large_streaming_tail_corruption_and_file_mutation_guard() {
             writer.write_all(b"AAAA").unwrap();
             writer.flush().unwrap();
         }
-        let replay_err =
-            solve_auto(&mut sampled_file, &SolverOptions::default(), None).unwrap_err();
+        let replay_err = solve_auto(&mut sampled_file, &opts, None).unwrap_err();
         assert!(
             matches!(replay_err, EntroxError::Io(_)),
             "expected Io error on resized regular file, got: {replay_err}"
@@ -387,8 +415,7 @@ fn t22_large_streaming_tail_corruption_and_file_mutation_guard() {
             writer.write_all(b"ZZZZ").unwrap();
             writer.flush().unwrap();
         }
-        let replay_err =
-            solve_auto(&mut sampled_file, &SolverOptions::default(), None).unwrap_err();
+        let replay_err = solve_auto(&mut sampled_file, &opts, None).unwrap_err();
         assert!(
             matches!(replay_err, EntroxError::Io(_)),
             "expected Io error on modified regular file, got: {replay_err}"

@@ -59,7 +59,15 @@ pub fn render_all() -> Vec<(String, String)> {
 }
 
 fn normalize_lf(text: String) -> String {
-    text.replace("\r\n", "\n")
+    let mut normalized = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n', ' ', '\t']);
+        normalized.push_str(body);
+        if line.ends_with('\n') {
+            normalized.push('\n');
+        }
+    }
+    normalized
 }
 
 pub fn render_envelope() -> String {
@@ -70,17 +78,28 @@ pub fn render_envelope() -> String {
         env!("CARGO_PKG_VERSION"),
         "\" \"Entrox Reference\"\n",
         ".SH NAME\n",
-        "entrox\\-envelope \\- age (default) and experimental ENTX v1 container specification\n",
+        "entrox\\-envelope \\- age, Fernet, and experimental ENTX v1 container formats\n",
         ".SH DESCRIPTION\n",
-        "Entrox supports two authenticated container formats: ",
+        "Entrox supports three authenticated container formats: ",
         "\\fBage\\fR ",
-        "(age-encryption.org/v1, recommended default) and ",
+        "(age-encryption.org/v1, recommended default), ",
+        "\\fBfernet\\fR ",
+        "(symmetric AES-128-CBC + HMAC-SHA256 authenticated tokens), and ",
         "\\fBentx\\fR ",
         "(experimental opt-in ENTX v1 draft).\n",
         ".SH AGE FORMAT\n",
         "Default encryption uses standard age-encryption.org/v1 framing with X25519 recipients ",
         "(with GREASE stanza padding) or scrypt passphrases, HMAC-SHA256 header MAC, and ",
         "64 KiB ChaCha20-Poly1305 STREAM chunks.\n",
+        ".SH FERNET FORMAT\n",
+        "Fernet tokens are URL-safe Base64 encodings of ",
+        "Version (0x80, 1 byte) || Timestamp (u64 BE, 8 bytes) || IV (16 bytes) || ",
+        "AES-128-CBC ciphertext (PKCS#7 padded) || HMAC-SHA256 tag (32 bytes) using a 32-byte key ",
+        "(16-byte signing key || 16-byte AES key). Decryption verifies HMAC-SHA256 in constant time ",
+        "before decrypting any block or inspecting padding.\n",
+        ".PP\n",
+        "Encryption and decryption apply the same buffer limit to the decoded token, including framing. ",
+        "The limit is the smaller of the configured memory budget and 64 MiB.\n",
         ".SH EXPERIMENTAL ENTX V1 HEADER (102 BYTES, LITTLE-ENDIAN)\n",
         ".TP\n.B magic_version (5 bytes)\n45 4E 54 58 01 (\"ENTX\" + version 0x01).\n",
         ".TP\n.B cipher_id (1 byte)\n01 = XChaCha20-Poly1305 (default), 02 = AES-256-GCM.\n",
@@ -225,6 +244,9 @@ mod tests {
             "docs/man/entrox.1",
             "docs/man/entrox-analyze.1",
             "docs/man/entrox-auto.1",
+            "docs/man/entrox-inspect.1",
+            "docs/man/entrox-doctor.1",
+            "docs/man/entrox-bench.1",
             "docs/man/entrox-manual.1",
             "docs/man/entrox-envelope.5",
             "docs/man/entrox-algorithms.7",

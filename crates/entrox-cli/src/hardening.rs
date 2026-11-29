@@ -1,4 +1,48 @@
 use entrox_core::secret::SecretBytes;
+use serde::Serialize;
+
+#[derive(Default, Serialize)]
+pub(super) struct ProcessControls {
+    pub(super) core_limit_zero: Option<bool>,
+    pub(super) dumpable_disabled: Option<bool>,
+    pub(super) crash_ui_suppressed: Option<bool>,
+}
+
+impl ProcessControls {
+    pub(super) fn dump_suppression_observed(&self) -> bool {
+        self.core_limit_zero == Some(true)
+            && (!cfg!(any(target_os = "linux", target_os = "android"))
+                || self.dumpable_disabled == Some(true))
+    }
+}
+
+/// Observe the process controls without changing them or the host reporting policy.
+pub(super) fn process_controls() -> ProcessControls {
+    let mut controls = ProcessControls::default();
+    #[cfg(unix)]
+    {
+        use rustix::process::{getrlimit, Resource};
+
+        controls.core_limit_zero = Some(getrlimit(Resource::Core).current == Some(0));
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use rustix::process::{dumpable_behavior, DumpableBehavior};
+
+        controls.dumpable_disabled = dumpable_behavior()
+            .ok()
+            .map(|mode| mode == DumpableBehavior::NotDumpable);
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::{GetErrorMode, SEM_NOGPFAULTERRORBOX};
+
+        // SAFETY: `GetErrorMode` reads this process's error mode and takes no arguments.
+        let mode = unsafe { GetErrorMode() };
+        controls.crash_ui_suppressed = Some(mode & SEM_NOGPFAULTERRORBOX != 0);
+    }
+    controls
+}
 
 /// Apply best-effort process dump-suppression controls (V7).
 ///

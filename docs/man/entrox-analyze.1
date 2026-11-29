@@ -4,7 +4,7 @@
 .SH NAME
 entrox\-analyze \- Inspect statistical signals, structure, and likely encodings without writing decoded output
 .SH SYNOPSIS
-\fBentrox analyze\fR [\fB\-i\fR|\fB\-\-input\fR] [\fB\-\-max\-input\-bytes\fR] [\fB\-\-json\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+\fBentrox analyze\fR [\fB\-i\fR|\fB\-\-input\fR] [\fB\-\-max\-input\-bytes\fR] [\fB\-\-lang\fR] [\fB\-\-json\fR] [\fB\-h\fR|\fB\-\-help\fR]
 .SH DESCRIPTION
 Inspect statistical signals, structure, and likely encodings without writing decoded output
 .SH OPTIONS
@@ -14,6 +14,9 @@ Read a regular file, or use \*(Aq\-\*(Aq for stdin
 .TP
 \fB\-\-max\-input\-bytes\fR \fI<MAX_INPUT_BYTES>\fR
 Maximum source bytes read from input
+.TP
+\fB\-\-lang\fR \fI<LANGS>\fR
+Limit Latin language scoring to comma\-separated ISO codes (e.g. en,es,fr,de)
 .TP
 \fB\-\-json\fR
 Emit structured JSON analysis output on stdout

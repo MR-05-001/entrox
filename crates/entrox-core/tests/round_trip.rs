@@ -26,7 +26,7 @@ fn payloads(operation: Operation) -> Option<BoxedStrategy<Vec<u8>>> {
     use Operation::*;
 
     Some(match operation {
-        Age | Blake3 | Crc32 | Entx | Md5 | Sha256 | Sha512 => return None,
+        Age | Blake3 | Crc32 | Entx | Fernet | Md5 | Sha256 | Sha512 => return None,
         Ascii => prop::collection::vec(0u8..=0x7f, 0..=512).boxed(),
         Html | Utf8 | Utf16Be | Utf16Le | Utf32Be | Utf32Le => prop::collection::vec(
             prop_oneof![4 => any::<char>(), 1 => prop::sample::select(vec!['&', '<', '>', '"', '\'', '\0', '🙂'])],
@@ -82,13 +82,51 @@ fn every_registered_reversible_operation_round_trips_legal_payloads() {
             failure_persistence: None,
             ..Config::default()
         });
-        let strategy = (payload, 1usize..=257, 1usize..=257, any::<u8>(), 0i8..=25);
+        let strategy = (
+            payload,
+            1usize..=257,
+            1usize..=257,
+            any::<u8>(),
+            0i8..=25,
+            1usize..=16,
+        );
         runner
             .run(
                 &strategy,
-                |(raw, source_chunk, encoded_chunk, key, shift)| {
+                |(raw, source_chunk, encoded_chunk, key, shift, key_idx)| {
                     let param = match operation {
+                        Operation::Affine => {
+                            let valid_a = [1u8, 3, 5, 7, 9, 11, 15, 17, 19, 21, 23, 25];
+                            let a = valid_a[key_idx % valid_a.len()];
+                            let b = (shift as u8) % 26;
+                            Some(format!("key={a},{b}"))
+                        }
+                        Operation::Beaufort | Operation::Vigenere => {
+                            let len = 1 + (key_idx % 8);
+                            let mut k = String::from("key=");
+                            for i in 0..len {
+                                let ch =
+                                    b'A' + (((key as usize) + i * 7 + shift as usize) % 26) as u8;
+                                k.push(char::from(ch));
+                            }
+                            Some(k)
+                        }
+                        Operation::Bitrotate => Some(format!("bits={}", 1 + (key % 7))),
                         Operation::Caesar => Some(format!("shift={shift}")),
+                        Operation::Railfence => Some(format!("rails={}", 2 + (key % 15))),
+                        Operation::RepeatingXor => Some(format!(
+                            "key=hex:{:02x}{:02x}{:02x}",
+                            key,
+                            key.wrapping_add(shift as u8),
+                            (key_idx as u8).wrapping_mul(17)
+                        )),
+                        Operation::Substitution => {
+                            let mut alpha = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+                            let rot = ((shift as usize) + key_idx) % 26;
+                            alpha.rotate_left(rot);
+                            alpha.reverse();
+                            Some(format!("key={}", std::str::from_utf8(&alpha).unwrap()))
+                        }
                         Operation::Xor => Some(format!("key=0x{key:02x}")),
                         _ => None,
                     };

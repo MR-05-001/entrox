@@ -10,6 +10,7 @@ pub mod compression;
 pub mod crypto;
 pub mod decimal_codec;
 pub mod error;
+pub mod formats;
 pub mod hashing;
 pub mod hex_codec;
 pub mod html_codec;

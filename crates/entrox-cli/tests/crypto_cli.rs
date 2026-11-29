@@ -387,3 +387,111 @@ fn credentials_env_stdin_password_and_kdf_bounds_behave_per_spec() {
     assert_eq!(dec_fast_fail.status.code(), Some(1));
     assert_eq!(fs::read(&pre_existing_out).unwrap(), b"keep-me");
 }
+
+#[test]
+fn cli_fernet_keygen_encrypt_decrypt_and_safety_checks() {
+    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let key_path = dir.path().join("fernet.key");
+    let tok_path = dir.path().join("secret.fernet");
+    let plain_path = dir.path().join("secret.plain");
+
+    // Keygen creates new 44-char URL-safe Base64 key without printing secret to stdout/stderr.
+    let kg = entrox(&["keygen", "-a", "fernet", "-o", key_path.to_str().unwrap()]);
+    assert!(kg.status.success(), "{:?}", kg.stderr);
+    assert!(kg.stdout.is_empty());
+    let key_txt = fs::read_to_string(&key_path).unwrap();
+    assert_eq!(key_txt.trim().len(), 44);
+    assert!(!String::from_utf8_lossy(&kg.stderr).contains(key_txt.trim()));
+
+    // Unsupported flags on Fernet fail cleanly with exit 2.
+    assert_eq!(
+        entrox_with_stdin(
+            &[
+                "encrypt",
+                "--envelope",
+                "fernet",
+                "--armor",
+                "--key-file",
+                key_path.to_str().unwrap()
+            ],
+            b"hi"
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+    assert_eq!(
+        entrox_with_stdin(
+            &[
+                "encrypt",
+                "--envelope",
+                "fernet",
+                "--password",
+                "not-allowed"
+            ],
+            b"hi"
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+
+    // Encrypt via --key-file -> Fernet token file.
+    let msg = b"cli fernet verified payload";
+    let enc = entrox_with_stdin(
+        &[
+            "encrypt",
+            "--envelope",
+            "fernet",
+            "--key-file",
+            key_path.to_str().unwrap(),
+            "-o",
+            tok_path.to_str().unwrap(),
+        ],
+        msg,
+    );
+    assert!(enc.status.success(), "{:?}", enc.stderr);
+    let tok_text = fs::read_to_string(&tok_path).unwrap();
+    assert!(tok_text.starts_with("gAAAAAB"));
+
+    // Decrypt via --key-env to named sensitive file.
+    let mut dec_cmd = Command::new(env!("CARGO_BIN_EXE_entrox"));
+    dec_cmd
+        .args([
+            "decrypt",
+            "--envelope",
+            "fernet",
+            "--key-env",
+            "ENTROX_FERNET_KEY",
+            "-i",
+            tok_path.to_str().unwrap(),
+            "-o",
+            plain_path.to_str().unwrap(),
+        ])
+        .env("ENTROX_FERNET_KEY", key_txt.trim())
+        .stdin(Stdio::null());
+    let dec = dec_cmd.output().unwrap();
+    assert!(dec.status.success(), "{:?}", dec.stderr);
+    assert_eq!(fs::read(&plain_path).unwrap(), msg);
+
+    // Tampered token exits non-zero and leaves no output file.
+    let mut tampered = tok_text.into_bytes();
+    let idx = tampered.len() - 3;
+    tampered[idx] = if tampered[idx] == b'A' { b'B' } else { b'A' };
+    let bad_tok_path = dir.path().join("bad.fernet");
+    let bad_out = dir.path().join("should_not_exist.txt");
+    fs::write(&bad_tok_path, &tampered).unwrap();
+    let bad_dec = entrox(&[
+        "decrypt",
+        "--envelope",
+        "fernet",
+        "--key-file",
+        key_path.to_str().unwrap(),
+        "-i",
+        bad_tok_path.to_str().unwrap(),
+        "-o",
+        bad_out.to_str().unwrap(),
+    ]);
+    assert!(!bad_dec.status.success());
+    assert!(!bad_out.exists());
+}

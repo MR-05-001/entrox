@@ -1,10 +1,13 @@
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::time::Duration;
 
 use crate::error::{EntroxError, Guardrail};
 use crate::intel::stats::is_unsafe_terminal_char;
 use crate::intel::{BudgetLedger, ChainStep};
+use crate::registry::Operation;
 use crate::stream::read_chunk;
 use crate::traits::Execution;
 
@@ -248,6 +251,46 @@ impl SampledInput {
         })
     }
 
+    /// Read at most `max_bytes` from the start of the sampled input for linear token scanning.
+    pub fn read_scan_prefix(&mut self, max_bytes: usize) -> Result<Vec<u8>, EntroxError> {
+        let ledger = BudgetLedger::new(usize::MAX, usize::MAX, None);
+        self.read_scan_prefix_checked(max_bytes, &ledger)
+    }
+
+    pub(crate) fn read_scan_prefix_checked(
+        &mut self,
+        max_bytes: usize,
+        ledger: &BudgetLedger,
+    ) -> Result<Vec<u8>, EntroxError> {
+        ledger.check_cancelled()?;
+        if self.windows.complete_in_prefix || max_bytes <= self.windows.prefix.len() {
+            let take = max_bytes.min(self.windows.prefix.len());
+            return Ok(self.windows.prefix[..take].to_vec());
+        }
+        match &mut self.source {
+            SampleSource::InMemory(bytes) => {
+                let take = max_bytes.min(bytes.len());
+                Ok(bytes[..take].to_vec())
+            }
+            SampleSource::RegularFile { file, .. } | SampleSource::SpoolFile(file) => {
+                file.seek(SeekFrom::Start(0))?;
+                let mut reader = CheckedReplayReader::new(
+                    file,
+                    self.windows.total_bytes,
+                    self.windows.blake3_hex.clone(),
+                    ledger,
+                );
+                let capacity =
+                    max_bytes.min(usize::try_from(self.windows.total_bytes).unwrap_or(usize::MAX));
+                let mut out = Vec::with_capacity(capacity);
+                io::copy(&mut (&mut reader).take(capacity as u64), &mut out)
+                    .map_err(map_replay_err)?;
+                io::copy(&mut reader, &mut io::sink()).map_err(map_replay_err)?;
+                Ok(out)
+            }
+        }
+    }
+
     pub fn replay_chain(
         &mut self,
         chain: &[ChainStep],
@@ -263,7 +306,14 @@ impl SampledInput {
             SampleSource::InMemory(bytes) => {
                 let checked =
                     CheckedReplayReader::new(&bytes[..], expected_bytes, expected_hash, ledger);
-                execute_pipeline(checked, chain, max_output_bytes, ledger, output)
+                execute_pipeline(
+                    checked,
+                    chain,
+                    expected_bytes,
+                    max_output_bytes,
+                    ledger,
+                    output,
+                )
             }
             SampleSource::RegularFile { file, expected_len } => {
                 let current_len = file.metadata()?.len();
@@ -276,7 +326,14 @@ impl SampledInput {
                 file.seek(SeekFrom::Start(0))?;
                 let checked =
                     CheckedReplayReader::new(&*file, expected_bytes, expected_hash.clone(), ledger);
-                let res = execute_pipeline(checked, chain, max_output_bytes, ledger, output);
+                let res = execute_pipeline(
+                    checked,
+                    chain,
+                    expected_bytes,
+                    max_output_bytes,
+                    ledger,
+                    output,
+                );
                 if let Err(err) = res {
                     if !matches!(err, EntroxError::Timeout | EntroxError::Guardrail(_)) {
                         verify_regular_file_unchanged(file, *expected_len, &expected_hash)?;
@@ -289,7 +346,14 @@ impl SampledInput {
                 file.seek(SeekFrom::Start(0))?;
                 let checked =
                     CheckedReplayReader::new(&*file, expected_bytes, expected_hash, ledger);
-                execute_pipeline(checked, chain, max_output_bytes, ledger, output)
+                execute_pipeline(
+                    checked,
+                    chain,
+                    expected_bytes,
+                    max_output_bytes,
+                    ledger,
+                    output,
+                )
             }
         }
     }
@@ -606,7 +670,7 @@ impl StreamingUtf8Check {
 struct MetricsCappedWriter<'a, W> {
     inner: W,
     written: u64,
-    limit: u64,
+    remaining_expansion: &'a AtomicU64,
     hasher: blake3::Hasher,
     head: Vec<u8>,
     tail: RingWindow,
@@ -615,11 +679,11 @@ struct MetricsCappedWriter<'a, W> {
 }
 
 impl<'a, W: Write> MetricsCappedWriter<'a, W> {
-    fn new(inner: W, limit: u64, ledger: &'a BudgetLedger) -> Self {
+    fn new(inner: W, remaining_expansion: &'a AtomicU64, ledger: &'a BudgetLedger) -> Self {
         Self {
             inner,
             written: 0,
-            limit,
+            remaining_expansion,
             hasher: blake3::Hasher::new(),
             head: Vec::with_capacity(4096),
             tail: RingWindow::new(WINDOW_SAMPLE_BYTES),
@@ -665,18 +729,9 @@ impl<W: Write> Write for MetricsCappedWriter<'_, W> {
         self.ledger
             .check_cancelled()
             .map_err(ledger_err_to_io_err)?;
-        let next = self
-            .written
-            .checked_add(buf.len() as u64)
-            .ok_or_else(|| io::Error::new(ErrorKind::FileTooLarge, Guardrail::ExpansionBudget))?;
-        if next > self.limit {
-            return Err(io::Error::new(
-                ErrorKind::FileTooLarge,
-                Guardrail::ExpansionBudget,
-            ));
-        }
+        charge_expansion(self.remaining_expansion, buf.len())?;
         self.inner.write_all(buf)?;
-        self.written = next;
+        self.written += buf.len() as u64;
         self.hasher.update(buf);
         self.utf8_check.push(buf);
         if self.head.len() < PREFIX_SAMPLE_BYTES {
@@ -737,7 +792,7 @@ impl Read for ChannelReader<'_> {
                 }
                 return Ok(take);
             }
-            match self.rx.recv() {
+            match self.rx.recv_timeout(Duration::from_millis(10)) {
                 Ok(PipeMsg::Data(chunk)) => {
                     self.cur = chunk;
                     self.pos = 0;
@@ -746,7 +801,8 @@ impl Read for ChannelReader<'_> {
                     self.done = true;
                     return Ok(0);
                 }
-                Err(_) => {
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
                     self.ledger
                         .check_cancelled()
                         .map_err(ledger_err_to_io_err)?;
@@ -760,16 +816,33 @@ impl Read for ChannelReader<'_> {
     }
 }
 
-struct ChannelWriter {
-    tx: mpsc::SyncSender<PipeMsg>,
-    buf: Vec<u8>,
+fn charge_expansion(remaining: &AtomicU64, bytes: usize) -> io::Result<()> {
+    remaining
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_sub(bytes as u64)
+        })
+        .map(|_| ())
+        .map_err(|_| io::Error::new(ErrorKind::FileTooLarge, Guardrail::ExpansionBudget))
 }
 
-impl ChannelWriter {
-    fn new(tx: mpsc::SyncSender<PipeMsg>) -> Self {
+struct ChannelWriter<'a> {
+    tx: mpsc::SyncSender<PipeMsg>,
+    buf: Vec<u8>,
+    remaining_expansion: &'a AtomicU64,
+    ledger: &'a BudgetLedger,
+}
+
+impl<'a> ChannelWriter<'a> {
+    fn new(
+        tx: mpsc::SyncSender<PipeMsg>,
+        remaining_expansion: &'a AtomicU64,
+        ledger: &'a BudgetLedger,
+    ) -> Self {
         Self {
             tx,
             buf: Vec::with_capacity(PIPE_CHUNK_BYTES),
+            remaining_expansion,
+            ledger,
         }
     }
 
@@ -786,9 +859,13 @@ impl ChannelWriter {
     }
 }
 
-impl Write for ChannelWriter {
+impl Write for ChannelWriter<'_> {
     fn write(&mut self, mut data: &[u8]) -> io::Result<usize> {
+        self.ledger
+            .check_cancelled()
+            .map_err(ledger_err_to_io_err)?;
         let total = data.len();
+        charge_expansion(self.remaining_expansion, total)?;
         while !data.is_empty() {
             let space = PIPE_CHUNK_BYTES - self.buf.len();
             let take = space.min(data.len());
@@ -818,13 +895,43 @@ impl Write for ChannelWriter {
 fn execute_pipeline<R: Read + Send>(
     input: R,
     chain: &[ChainStep],
+    input_bytes: u64,
     max_output_bytes: u64,
     ledger: &BudgetLedger,
     output: impl Write,
 ) -> Result<ReplayOutcome, EntroxError> {
+    let queue_bytes = chain
+        .len()
+        .saturating_sub(1)
+        .saturating_mul((PIPE_QUEUE_DEPTH + 2) * PIPE_CHUNK_BYTES);
+    let stage_bytes = chain
+        .iter()
+        .enumerate()
+        .fold(0usize, |total, (index, step)| {
+            let buffered = if matches!(step.operation, Operation::Railfence | Operation::Reverse) {
+                let input_bound = if index == 0 {
+                    input_bytes
+                } else {
+                    max_output_bytes
+                };
+                (input_bound.min(crate::classical::MAX_REVERSE_BYTES as u64) as usize)
+                    .saturating_mul(4)
+            } else {
+                0
+            };
+            total
+                .saturating_add(2 * PIPE_CHUNK_BYTES)
+                .saturating_add(buffered)
+        });
+    let _memory = ledger.try_reserve_mem(
+        queue_bytes
+            .saturating_add(stage_bytes)
+            .saturating_add(PREFIX_SAMPLE_BYTES + WINDOW_SAMPLE_BYTES + 4096),
+    )?;
+    let remaining_expansion = &AtomicU64::new(max_output_bytes);
     if chain.is_empty() {
         let mut input = input;
-        let mut sink = MetricsCappedWriter::new(output, max_output_bytes, ledger);
+        let mut sink = MetricsCappedWriter::new(output, remaining_expansion, ledger);
         io::copy(&mut input, &mut sink).map_err(map_replay_err)?;
         sink.flush()?;
         return Ok(sink.into_outcome());
@@ -839,7 +946,7 @@ fn execute_pipeline<R: Read + Send>(
         .collect::<Result<_, _>>()?;
 
     if executions.len() == 1 {
-        let mut sink = MetricsCappedWriter::new(output, max_output_bytes, ledger);
+        let mut sink = MetricsCappedWriter::new(output, remaining_expansion, ledger);
         executions[0]
             .run(input, &mut sink, max_output_bytes)
             .map_err(map_replay_err)?;
@@ -847,9 +954,7 @@ fn execute_pipeline<R: Read + Send>(
         return Ok(sink.into_outcome());
     }
 
-    let _mem =
-        ledger.try_reserve_mem((executions.len() - 1) * PIPE_QUEUE_DEPTH * PIPE_CHUNK_BYTES)?;
-    let mut sink = MetricsCappedWriter::new(output, max_output_bytes, ledger);
+    let mut sink = MetricsCappedWriter::new(output, remaining_expansion, ledger);
     let mut stage_results: Vec<io::Result<()>> = Vec::with_capacity(executions.len());
     let mut first_input = Some(input);
 
@@ -872,7 +977,7 @@ fn execute_pipeline<R: Read + Send>(
                 if is_first {
                     let stage_in = first_input.take().expect("first stage input");
                     handles.push(scope.spawn(move || -> io::Result<()> {
-                        let mut writer = ChannelWriter::new(tx);
+                        let mut writer = ChannelWriter::new(tx, remaining_expansion, ledger);
                         exec.run(stage_in, &mut writer, max_output_bytes)?;
                         writer.finish_eof()
                     }));
@@ -880,7 +985,7 @@ fn execute_pipeline<R: Read + Send>(
                     let prev = prev_rx.expect("middle stage receiver");
                     handles.push(scope.spawn(move || -> io::Result<()> {
                         let mut reader = ChannelReader::new(prev, ledger);
-                        let mut writer = ChannelWriter::new(tx);
+                        let mut writer = ChannelWriter::new(tx, remaining_expansion, ledger);
                         exec.run(&mut reader, &mut writer, max_output_bytes)?;
                         writer.finish_eof()
                     }));

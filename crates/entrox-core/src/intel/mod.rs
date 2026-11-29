@@ -1,7 +1,10 @@
+pub mod langs;
 pub mod sampler;
+pub mod scanner;
 pub mod scorer;
 pub mod solver;
 pub mod stats;
+pub(crate) mod tier2;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -55,11 +58,12 @@ impl Default for CalibratedConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct ChainStep {
     pub operation: Operation,
     pub direction: Direction,
     pub param: Option<u8>,
+    pub param_text: Option<String>,
     pub layer_confidence_bps: u32,
 }
 
@@ -70,40 +74,95 @@ impl ChainStep {
         param: Option<u8>,
         layer_confidence: f64,
     ) -> Self {
+        Self::with_text(operation, direction, param, None, layer_confidence)
+    }
+
+    pub fn with_text(
+        operation: Operation,
+        direction: Direction,
+        param: Option<u8>,
+        param_text: Option<String>,
+        layer_confidence: f64,
+    ) -> Self {
         Self {
             operation,
             direction,
             param,
+            param_text,
             layer_confidence_bps: (layer_confidence.clamp(0.0, 1.0) * 10_000.0).round() as u32,
         }
     }
 
-    pub fn layer_confidence(self) -> f64 {
+    pub fn layer_confidence(&self) -> f64 {
         f64::from(self.layer_confidence_bps) / 10_000.0
     }
 
-    pub fn params_map(self) -> BTreeMap<String, String> {
+    pub fn params_map(&self) -> BTreeMap<String, String> {
         let mut map = BTreeMap::new();
-        if let Some(val) = self.param {
-            match self.operation {
-                Operation::Caesar => {
+        match self.operation {
+            Operation::Caesar => {
+                if let Some(val) = self.param {
                     map.insert("shift".to_owned(), val.to_string());
                 }
-                Operation::Xor => {
+            }
+            Operation::Xor => {
+                if let Some(val) = self.param {
                     map.insert("key".to_owned(), format!("0x{val:02x}"));
                 }
-                _ => {}
             }
+            Operation::Railfence => {
+                if let Some(val) = self.param {
+                    map.insert("rails".to_owned(), val.to_string());
+                }
+            }
+            Operation::Bitrotate => {
+                if let Some(val) = self.param {
+                    map.insert("bits".to_owned(), val.to_string());
+                }
+            }
+            Operation::RepeatingXor
+            | Operation::Vigenere
+            | Operation::Beaufort
+            | Operation::Affine
+            | Operation::Substitution => {
+                if let Some(val) = &self.param_text {
+                    map.insert("key".to_owned(), val.clone());
+                }
+            }
+            _ => {}
         }
         map
     }
 
-    pub fn param_arg(self) -> Option<String> {
-        self.param.and_then(|val| match self.operation {
-            Operation::Caesar => Some(format!("shift={val}")),
-            Operation::Xor => Some(format!("key=0x{val:02x}")),
+    pub fn param_arg(&self) -> Option<String> {
+        match self.operation {
+            Operation::Caesar => self.param.map(|val| format!("shift={val}")),
+            Operation::Xor => self.param.map(|val| format!("key=0x{val:02x}")),
+            Operation::Railfence => self.param.map(|val| format!("rails={val}")),
+            Operation::Bitrotate => self.param.map(|val| format!("bits={val}")),
+            Operation::RepeatingXor
+            | Operation::Vigenere
+            | Operation::Beaufort
+            | Operation::Affine
+            | Operation::Substitution => self.param_text.as_ref().map(|val| format!("key={val}")),
             _ => None,
-        })
+        }
+    }
+}
+
+pub fn format_repeating_xor_key(key: &[u8]) -> String {
+    if key.iter().all(|&b| (0x21..=0x7E).contains(&b))
+        && !key.starts_with(b"hex:")
+        && !key.starts_with(b"0x")
+    {
+        String::from_utf8(key.to_vec()).expect("ASCII")
+    } else {
+        let mut s = String::from("hex:");
+        for &b in key {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{b:02x}");
+        }
+        s
     }
 }
 
@@ -111,6 +170,7 @@ impl ChainStep {
 #[serde(rename_all = "snake_case")]
 pub enum AnalysisStatus {
     Solved,
+    ScanOnly,
     NoSolution,
     Ambiguous,
     Unsupported,
@@ -124,6 +184,7 @@ impl AnalysisStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Solved => "solved",
+            Self::ScanOnly => "scan_only",
             Self::NoSolution => "no_solution",
             Self::Ambiguous => "ambiguous",
             Self::Unsupported => "unsupported",
@@ -147,6 +208,7 @@ pub enum OutputKind {
 pub enum EncryptedKind {
     Age,
     Entx,
+    Fernet,
 }
 
 impl EncryptedKind {
@@ -154,6 +216,7 @@ impl EncryptedKind {
         match self {
             Self::Age => "age",
             Self::Entx => "entx",
+            Self::Fernet => "fernet",
         }
     }
 }
@@ -215,9 +278,22 @@ impl BudgetLedger {
         self.max_memory_bytes
     }
 
+    pub(crate) fn remaining_memory(&self) -> usize {
+        self.max_memory_bytes
+            .saturating_sub(self.current_mem.load(Ordering::Acquire))
+    }
+
     pub fn remaining_nodes(&self) -> usize {
         self.max_nodes
             .saturating_sub(self.nodes.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn with_node_limit(&self, limit: usize) -> Self {
+        let mut scoped = self.clone();
+        scoped.max_nodes = self
+            .max_nodes
+            .min(self.nodes.load(Ordering::Acquire).saturating_add(limit));
+        scoped
     }
 
     pub fn try_reserve_mem(&self, bytes: usize) -> Result<MemReservation, EntroxError> {
@@ -294,6 +370,16 @@ impl BudgetLedger {
 pub struct MemReservation {
     bytes: usize,
     current_mem: Arc<AtomicUsize>,
+}
+
+impl MemReservation {
+    pub(crate) fn split(&mut self, bytes: usize) -> Option<Self> {
+        self.bytes = self.bytes.checked_sub(bytes)?;
+        Some(Self {
+            bytes,
+            current_mem: Arc::clone(&self.current_mem),
+        })
+    }
 }
 
 impl Drop for MemReservation {

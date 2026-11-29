@@ -147,6 +147,55 @@ pub(super) fn resolve_raw_key_32(
     }
 }
 
+pub(super) fn resolve_fernet_key(
+    cred: PreloadedCredential,
+    missing_interactive_behavior: MissingBehavior,
+) -> Result<SecretBytes, EntroxError> {
+    let raw_secret = resolve_raw_credential_text(cred, missing_interactive_behavior)?;
+    let text = std::str::from_utf8(raw_secret.expose())
+        .map_err(|_| EntroxError::Usage("fernet key must be valid UTF-8"))?;
+    let key = entrox_core::crypto::fernet::parse_key(text)?;
+    hardening::lock_secret(&key);
+    Ok(key)
+}
+
+fn resolve_raw_credential_text(
+    cred: PreloadedCredential,
+    missing_interactive_behavior: MissingBehavior,
+) -> Result<SecretBytes, EntroxError> {
+    match cred {
+        PreloadedCredential::InlinePassword(_) => Err(EntroxError::Usage(
+            "cannot supply symmetric key via --password; use --key-file, --key-stdin, --key-env, or --prompt-key",
+        )),
+        PreloadedCredential::EnvVar(secret) => Ok(secret),
+        PreloadedCredential::FileOrStdin { mut bytes, .. } => {
+            let trimmed = strip_single_trailing_newline(&bytes);
+            let out = copy_to_locked_secret(trimmed);
+            bytes.zeroize();
+            Ok(out)
+        }
+        PreloadedCredential::Prompt => {
+            let first = rpassword::prompt_password("Key: ")
+                .map_err(|_| EntroxError::Io(io::Error::other("failed reading key prompt")))?;
+            let out = copy_to_locked_secret(first.as_bytes());
+            let mut z = first;
+            z.zeroize();
+            Ok(out)
+        }
+        PreloadedCredential::Unspecified => {
+            if !io::stdin().is_terminal() {
+                return Err(missing_interactive_behavior.into_error());
+            }
+            let first = rpassword::prompt_password("Key: ")
+                .map_err(|_| EntroxError::Io(io::Error::other("failed reading key prompt")))?;
+            let out = copy_to_locked_secret(first.as_bytes());
+            let mut z = first;
+            z.zeroize();
+            Ok(out)
+        }
+    }
+}
+
 pub(super) fn resolve_age_identities(
     cred: PreloadedCredential,
 ) -> Result<Vec<AgeIdentity>, EntroxError> {
@@ -237,25 +286,27 @@ fn read_key_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, EntroxError> {
 
 fn read_capped_bytes(input: &mut impl Read) -> Result<Zeroizing<Vec<u8>>, EntroxError> {
     let mut out = Zeroizing::new(Vec::new());
-    let mut buf = [0u8; 4096];
+    let mut buf = Zeroizing::new([0u8; 4096]);
     loop {
-        match input.read(&mut buf) {
-            Ok(0) => {
-                buf.zeroize();
-                return Ok(out);
-            }
+        let to_read = buf.len().min(MAX_CREDENTIAL_BYTES - out.len() + 1);
+        match input.read(&mut buf[..to_read]) {
+            Ok(0) => return Ok(out),
             Ok(n) => {
-                if out.len().saturating_add(n) > MAX_CREDENTIAL_BYTES {
-                    buf.zeroize();
+                let needed = out.len() + n;
+                if needed > MAX_CREDENTIAL_BYTES {
                     return Err(EntroxError::Usage("credential input exceeds 16 MiB limit"));
+                }
+                if needed > out.capacity() {
+                    // Grow without reallocating a buffer that already contains credential bytes.
+                    let capacity = needed.max(out.capacity() * 2).min(MAX_CREDENTIAL_BYTES);
+                    let mut expanded = Zeroizing::new(Vec::with_capacity(capacity));
+                    expanded.extend_from_slice(&out);
+                    out = expanded;
                 }
                 out.extend_from_slice(&buf[..n]);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                buf.zeroize();
-                return Err(EntroxError::Io(err));
-            }
+            Err(err) => return Err(EntroxError::Io(err)),
         }
     }
 }
@@ -295,4 +346,16 @@ fn copy_to_locked_secret(bytes: &[u8]) -> SecretBytes {
     secret.expose_mut().copy_from_slice(bytes);
     hardening::lock_secret(&secret);
     secret
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capped_credential_reads_preserve_bytes_across_buffer_growth() {
+        let expected = vec![b'a'; 9000];
+        let actual = read_capped_bytes(&mut expected.as_slice()).unwrap();
+        assert_eq!(&*actual, &expected);
+    }
 }

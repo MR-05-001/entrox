@@ -20,7 +20,16 @@ entrox\-analyze(1)
 Inspect statistical signals, structure, and likely encodings without writing decoded output
 .TP
 entrox\-auto(1)
-Automatically detect and peel Tier\-1 encoding, compression, and classical layers
+Automatically detect and peel Tier\-1/Tier\-2 encoding, compression, and classical layers
+.TP
+entrox\-inspect(1)
+Inspect structural metadata for OpenSSL Salted__, age, ENTX, Fernet, JWT, PEM, and containers
+.TP
+entrox\-doctor(1)
+Run built\-in runtime, hardening, backend, and feature diagnostics
+.TP
+entrox\-bench(1)
+Benchmark core hashing, codec, compression, and crypto backends locally
 .TP
 entrox\-encode(1)
 Encode raw bytes or apply a classical transform
@@ -29,10 +38,10 @@ entrox\-decode(1)
 Decode or reverse a transform. Stdout may contain partial output on failure
 .TP
 entrox\-encrypt(1)
-Encrypt bytes into an age (default) or experimental ENTX container
+Encrypt bytes into an age (default), Fernet, or experimental ENTX container
 .TP
 entrox\-decrypt(1)
-Decrypt an age (default) or experimental ENTX container with full verification
+Decrypt an age (default), Fernet, or experimental ENTX container with full verification
 .TP
 entrox\-keygen(1)
 Generate a secret key file without overwriting an existing file

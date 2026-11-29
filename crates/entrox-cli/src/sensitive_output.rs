@@ -131,8 +131,18 @@ mod tests {
         assert!(!directory.path().join("escaped.key").exists());
 
         let created = physical.join("ok.key");
-        publish_sensitive_new(&created, |file| file.write_all(b"secret")).unwrap();
+        publish_sensitive_new(&created, |file| {
+            let mut entries = fs::read_dir(&physical)?;
+            let staged = entries.next().expect("staging directory is present")?;
+            let metadata = staged.metadata()?;
+            assert!(metadata.is_dir());
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+            assert!(entries.next().is_none());
+            file.write_all(b"secret")
+        })
+        .unwrap();
         let mode = fs::metadata(&created).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        assert_eq!(fs::read_dir(&physical).unwrap().count(), 1);
     }
 }

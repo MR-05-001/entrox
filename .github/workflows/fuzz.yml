@@ -3,21 +3,33 @@ name: Fuzz
 on:
   push:
     paths:
-      - 'crates/entrox-core/src/crypto/**'
+      - 'Cargo.lock'
+      - 'crates/entrox-core/Cargo.toml'
+      - 'crates/entrox-core/src/**'
       - 'fuzz/**'
-      - '.github/workflows/fuzz.yml'
+      - '.github/workflows/fuzz*.yml'
   pull_request:
     paths:
-      - 'crates/entrox-core/src/crypto/**'
+      - 'Cargo.lock'
+      - 'crates/entrox-core/Cargo.toml'
+      - 'crates/entrox-core/src/**'
       - 'fuzz/**'
-      - '.github/workflows/fuzz.yml'
+      - '.github/workflows/fuzz*.yml'
   schedule:
     - cron: '0 3 * * 0'
   workflow_dispatch:
     inputs:
+      target:
+        description: Primary fuzz target
+        default: entx_decrypt
+        type: choice
+        options:
+          - entx_decrypt
+          - age_decrypt
+          - fernet_decrypt
+          - inspect_parse
       duration:
-        description: 'Seconds to run entx_decrypt (use 3600 for 1-hour Phase 0.1b ENTX gate)'
-        required: false
+        description: Seconds for the primary target (1–14400, or 86400 for six sequential jobs)
         default: '3600'
         type: string
 
@@ -25,46 +37,108 @@ permissions:
   contents: read
 
 jobs:
-  crypto-fuzz:
-    name: ENTX & age fuzzing
+  smoke:
+    uses: ./.github/workflows/fuzz-run.yml
+    with:
+      target: all
+      seconds: 60
+
+  prepare:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    defaults:
-      run:
-        shell: bash
+    timeout-minutes: 5
+    outputs:
+      target: ${{ steps.inputs.outputs.target }}
+      seconds: ${{ steps.inputs.outputs.seconds }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - name: Install nightly Rust for cargo-fuzz
-        run: rustup toolchain install nightly --profile minimal --component llvm-tools-preview
-      - name: Install cargo-fuzz
-        run: cargo install --locked cargo-fuzz
-      - name: Build fuzz targets
-        run: cargo +nightly fuzz build
-      - name: Run entx_decrypt fuzzing
+      - id: inputs
+        name: Validate campaign settings
+        shell: bash
         env:
+          INPUT_TARGET: ${{ inputs.target }}
           INPUT_DURATION: ${{ inputs.duration }}
-          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$EVENT_NAME" = "schedule" ]; then
-            secs="${INPUT_DURATION:-3600}"
-          else
-            secs=60
-          fi
-          case "$secs" in
-            ''|*[!0-9]*)
-              echo "invalid fuzz duration: $secs" >&2
-              exit 2
-              ;;
+          target="${INPUT_TARGET:-entx_decrypt}"
+          case "$target" in
+            entx_decrypt|age_decrypt|fernet_decrypt|inspect_parse) ;;
+            *) echo 'invalid fuzz target' >&2; exit 2 ;;
           esac
-          if [ "$secs" -lt 1 ]; then
-            echo "fuzz duration must be at least 1 second: $secs" >&2
+          secs="${INPUT_DURATION:-3600}"
+          if [[ ! "$secs" =~ ^[1-9][0-9]{0,4}$ ]] || (( secs > 14400 && secs != 86400 )); then
+            echo 'fuzz duration must be 1–14400 or 86400 seconds' >&2
             exit 2
           fi
-          mkdir -p fuzz/corpus/entx_decrypt
-          cargo +nightly fuzz run entx_decrypt fuzz/corpus/entx_decrypt -- -max_total_time="$secs" -max_len=131072
-      - name: Run age_decrypt fuzz smoke
-        run: |
-          mkdir -p fuzz/corpus/age_decrypt
-          cargo +nightly fuzz run age_decrypt fuzz/corpus/age_decrypt -- -max_total_time=60 -max_len=131072
+          printf 'target=%s\nseconds=%s\n' "$target" "$secs" >> "$GITHUB_OUTPUT"
+
+  campaign:
+    needs: prepare
+    if: needs.prepare.outputs.seconds != '86400'
+    uses: ./.github/workflows/fuzz-run.yml
+    with:
+      target: ${{ needs.prepare.outputs.target }}
+      seconds: ${{ fromJSON(needs.prepare.outputs.seconds) }}
+
+  campaign_1:
+    name: 24-hour campaign, part 1 of 6
+    needs: prepare
+    if: needs.prepare.outputs.seconds == '86400'
+    uses: ./.github/workflows/fuzz-run.yml
+    with:
+      target: ${{ needs.prepare.outputs.target }}
+      seconds: 14400
+      next_corpus: fuzz-corpus-1
+
+  campaign_2:
+    name: 24-hour campaign, part 2 of 6
+    needs: [prepare, campaign_1]
+    if: needs.prepare.outputs.seconds == '86400'
+    uses: ./.github/workflows/fuzz-run.yml
+    with:
+      target: ${{ needs.prepare.outputs.target }}
+      seconds: 14400
+      previous_corpus: fuzz-corpus-1
+      next_corpus: fuzz-corpus-2
+
+  campaign_3:
+    name: 24-hour campaign, part 3 of 6
+    needs: [prepare, campaign_2]
+    if: needs.prepare.outputs.seconds == '86400'
+    uses: ./.github/workflows/fuzz-run.yml
+    with:
+      target: ${{ needs.prepare.outputs.target }}
+      seconds: 14400
+      previous_corpus: fuzz-corpus-2
+      next_corpus: fuzz-corpus-3
+
+  campaign_4:
+    name: 24-hour campaign, part 4 of 6
+    needs: [prepare, campaign_3]
+    if: needs.prepare.outputs.seconds == '86400'
+    uses: ./.github/workflows/fuzz-run.yml
+    with:
+      target: ${{ needs.prepare.outputs.target }}
+      seconds: 14400
+      previous_corpus: fuzz-corpus-3
+      next_corpus: fuzz-corpus-4
+
+  campaign_5:
+    name: 24-hour campaign, part 5 of 6
+    needs: [prepare, campaign_4]
+    if: needs.prepare.outputs.seconds == '86400'
+    uses: ./.github/workflows/fuzz-run.yml
+    with:
+      target: ${{ needs.prepare.outputs.target }}
+      seconds: 14400
+      previous_corpus: fuzz-corpus-4
+      next_corpus: fuzz-corpus-5
+
+  campaign_6:
+    name: 24-hour campaign, part 6 of 6
+    needs: [prepare, campaign_5]
+    if: needs.prepare.outputs.seconds == '86400'
+    uses: ./.github/workflows/fuzz-run.yml
+    with:
+      target: ${{ needs.prepare.outputs.target }}
+      seconds: 14400
+      previous_corpus: fuzz-corpus-5
+      next_corpus: fuzz-corpus-6
