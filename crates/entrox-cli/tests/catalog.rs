@@ -1,5 +1,7 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::process::{Command, Output};
+use std::time::Duration;
 
 fn entrox(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_entrox"))
@@ -330,11 +332,24 @@ fn explains_canonical_names_and_aliases() {
 fn help_does_not_echo_a_renamed_executable_with_bidi_controls() {
     let directory = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
     let binary = directory.path().join("\u{202e}renamed-entrox.exe");
-    fs::copy(env!("CARGO_BIN_EXE_entrox"), &binary).unwrap();
-    let result = Command::new(binary)
-        .args(["decode", "--help"])
-        .output()
-        .unwrap();
+    let original = env!("CARGO_BIN_EXE_entrox");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(original, &binary).unwrap();
+    #[cfg(not(unix))]
+    fs::copy(original, &binary).unwrap();
+
+    let mut help_command = Command::new(&binary);
+    help_command.args(["decode", "--help"]);
+    let mut result = help_command.output();
+    // A concurrent fork may briefly hold the copied executable open for writing before exec.
+    for _ in 0..10 {
+        if !matches!(&result, Err(error) if error.kind() == ErrorKind::ExecutableFileBusy) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        result = help_command.output();
+    }
+    let result = result.unwrap();
     assert!(result.status.success());
     assert!(result.stderr.is_empty());
     let help = std::str::from_utf8(&result.stdout).unwrap();

@@ -469,7 +469,7 @@ fn validate_decrypt_kdf(
             if log2_n == 0 || log2_n >= 64 || r == 0 || p == 0 {
                 return Err(EntroxError::AuthenticationFailed);
             }
-            if ScryptParams::new(log2_n, r, p).is_err() {
+            if scrypt_params(log2_n, r, p).is_none() {
                 return Err(EntroxError::AuthenticationFailed);
             }
             check_scrypt_bounds(log2_n, r, p, max_memory_bytes, allow_expensive_kdf)?;
@@ -543,7 +543,7 @@ pub fn validate_encrypt_kdf(
                     "scrypt requires log2_n >= 14, r >= 8, p >= 1 on encrypt",
                 ));
             }
-            if ScryptParams::new(log2_n, r, p).is_err() {
+            if scrypt_params(log2_n, r, p).is_none() {
                 return Err(EntroxError::Usage("invalid scrypt parameters"));
             }
             check_scrypt_bounds(log2_n, r, p, max_memory_bytes, allow_expensive_kdf)
@@ -565,6 +565,14 @@ pub fn validate_encrypt_kdf(
             Ok(())
         }
     }
+}
+
+fn scrypt_params(log2_n: u8, r: u32, p: u32) -> Option<ScryptParams> {
+    // Validate the scrypt product in a widened type before the backend's parameter check.
+    if u64::from(r) * u64::from(p) >= 1 << 30 {
+        return None;
+    }
+    ScryptParams::new(log2_n, r, p).ok()
 }
 
 fn check_scrypt_bounds(
@@ -636,7 +644,7 @@ fn derive_kdf_master_key(
                 .map_err(|_| ())?;
         }
         EntxKdfSpec::Scrypt { log2_n, r, p } => {
-            let params = ScryptParams::new(log2_n, r, p).map_err(|_| ())?;
+            let params = scrypt_params(log2_n, r, p).ok_or(())?;
             derive_scrypt(passphrase, salt, &params, &mut *out).map_err(|_| ())?;
         }
         EntxKdfSpec::Pbkdf2Sha256 { iterations } => {
@@ -659,4 +667,25 @@ fn derive_file_keys(
     hk.expand_multi_info(&[INFO_COMMIT_PREFIX, header_hash], &mut *key_commit)
         .expect("32 bytes");
     (file_key, key_commit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrypt_validation_enforces_the_backend_parameter_limit() {
+        assert!(scrypt_params(DEFAULT_SCRYPT_LOG_N, DEFAULT_SCRYPT_R, DEFAULT_SCRYPT_P).is_some());
+        let r = 1 << 29;
+        let p = 2;
+        assert!(matches!(
+            validate_decrypt_kdf(EntxKdfKind::Scrypt, [14, r, p], [0; 16], u64::MAX, true),
+            Err(EntroxError::AuthenticationFailed)
+        ));
+        assert!(matches!(
+            validate_encrypt_kdf(EntxKdfSpec::Scrypt { log2_n: 14, r, p }, u64::MAX, true),
+            Err(EntroxError::Usage(_))
+        ));
+        assert!(scrypt_params(DEFAULT_SCRYPT_LOG_N, u32::MAX, u32::MAX).is_none());
+    }
 }

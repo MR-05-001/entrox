@@ -596,7 +596,10 @@ pub fn detect_format(prefix: &[u8], tail: Option<&[u8]>, complete: bool) -> Dete
 
     // Exact magic + structural checks for terminal binary formats.
     if prefix.starts_with(b"\x89PNG\r\n\x1a\n") {
-        let has_iend = tail.unwrap_or(prefix).ends_with(b"\0\0\0\0IEND\xaeB`\x82");
+        let has_iend = tail
+            .unwrap_or(prefix)
+            .windows(12)
+            .any(|w| w == b"\0\0\0\0IEND\xaeB`\x82");
         if complete && !has_iend {
             fmt.magic = Some("PNG image header (incomplete)".to_owned());
         } else {

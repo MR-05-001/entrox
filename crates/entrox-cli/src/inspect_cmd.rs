@@ -237,9 +237,9 @@ fn read_bounded(
     reader: &mut dyn Read,
     limit: usize,
     enforce_cap: bool,
-) -> Result<(Vec<u8>, bool), EntroxError> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 64 * 1024];
+) -> Result<(zeroize::Zeroizing<Vec<u8>>, bool), EntroxError> {
+    let mut buf = zeroize::Zeroizing::new(Vec::new());
+    let mut chunk = zeroize::Zeroizing::new([0u8; 64 * 1024]);
     while buf.len() < limit {
         let max_read = chunk.len().min(limit - buf.len());
         let n = match reader.read(&mut chunk[..max_read]) {

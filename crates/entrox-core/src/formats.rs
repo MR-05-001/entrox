@@ -22,6 +22,7 @@ const MAX_PEM_DER_BYTES: usize = 64 * 1024;
 const MAX_JWT_HEADER_CHARS: usize = 16 * 1024;
 const MAX_JWT_CLAIMS_CHARS: usize = 256 * 1024;
 const MAX_INSPECT_CHUNKS: usize = 256;
+const MAX_PNG_SCAN_CHUNKS: usize = 65_536;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct OpenSslInspect {
@@ -164,7 +165,7 @@ pub fn inspect_bytes(
     let fmt = detect_format(data, if complete { Some(data) } else { None }, complete);
     let sha256_hex = hex_digest_sha256(data);
 
-    let openssl = inspect_openssl_salted(data);
+    let openssl = complete.then(|| inspect_openssl_salted(data)).flatten();
     let age = inspect_age(data);
     let entx = inspect_entx(data);
     let fernet = complete
@@ -410,7 +411,7 @@ pub fn inspect_pem(data: &[u8]) -> Vec<PemBlockInspect> {
                 in_headers = false;
                 continue;
             }
-            if in_headers && cur.contains(':') && !cur.contains('=') {
+            if in_headers && cur.contains(':') {
                 encrypted_header |= cur
                     .as_bytes()
                     .windows(9)
@@ -643,11 +644,11 @@ pub fn inspect_png(data: &[u8]) -> Option<PngInspect> {
     let mut height = None;
     let mut has_iend = false;
     let mut trailing_bytes = 0usize;
+    let mut scanned_chunks = 0usize;
 
-    while pos + 12 <= data.len() && chunks.len() < MAX_INSPECT_CHUNKS {
+    while pos + 12 <= data.len() && scanned_chunks < MAX_PNG_SCAN_CHUNKS {
         let len = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?);
         let kind_bytes = &data[pos + 4..pos + 8];
-        let kind = String::from_utf8_lossy(kind_bytes).into_owned();
         let Some(data_end) = pos.checked_add(8).and_then(|n| n.checked_add(len as usize)) else {
             break;
         };
@@ -657,13 +658,17 @@ pub fn inspect_png(data: &[u8]) -> Option<PngInspect> {
         if chunk_end > data.len() {
             break;
         }
+        scanned_chunks += 1;
         if kind_bytes == b"IHDR" && len >= 8 {
             width = Some(u32::from_be_bytes(data[pos + 8..pos + 12].try_into().ok()?));
             height = Some(u32::from_be_bytes(
                 data[pos + 12..pos + 16].try_into().ok()?,
             ));
         }
-        chunks.push(PngChunkInspect { kind, length: len });
+        if chunks.len() < MAX_INSPECT_CHUNKS {
+            let kind = String::from_utf8_lossy(kind_bytes).into_owned();
+            chunks.push(PngChunkInspect { kind, length: len });
+        }
         pos = chunk_end;
         if kind_bytes == b"IEND" {
             has_iend = true;
@@ -803,5 +808,43 @@ mod tests {
         }
         let mut oids = Vec::new();
         let _ = inspect_der_tlv(&deep_der, 0, &mut oids);
+
+        // Partial prefixes omit truncated OpenSSL ciphertext length while preserving magic detection.
+        let partial_ossl = inspect_prefix(b"Salted__12345678abcd", 1024, false);
+        assert!(partial_ossl.openssl.is_none());
+        assert_eq!(
+            partial_ossl.magic.as_deref(),
+            Some("OpenSSL Salted__ encrypted stream")
+        );
+
+        // PEM header lines containing '=' are headers rather than Base64 body data.
+        let header_eq_pem = format!(
+            "-----BEGIN PUBLIC KEY-----\nX-Custom: k=v==\n\n{}\n-----END PUBLIC KEY-----\n",
+            STANDARD.encode(der)
+        );
+        let eq_pems = inspect_pem(header_eq_pem.as_bytes());
+        assert_eq!(eq_pems.len(), 1);
+        assert_eq!(eq_pems[0].headers, vec!["X-Custom: k=v=="]);
+        assert!(eq_pems[0].base64_valid);
+
+        // PNG with > 256 chunks + trailing data still finds IEND and reports complete PNG magic.
+        let mut many_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        many_png.extend_from_slice(&13u32.to_be_bytes());
+        many_png.extend_from_slice(b"IHDR");
+        many_png.extend_from_slice(&64u32.to_be_bytes());
+        many_png.extend_from_slice(&32u32.to_be_bytes());
+        many_png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        for _ in 0..260 {
+            many_png.extend_from_slice(&0u32.to_be_bytes());
+            many_png.extend_from_slice(b"tEXt");
+            many_png.extend_from_slice(&[0u8; 4]);
+        }
+        many_png.extend_from_slice(b"\x00\x00\x00\x00IEND\xAE\x42\x60\x82EXTRA");
+        let many_rep = inspect_prefix(&many_png, many_png.len() as u64, true);
+        let many_info = many_rep.png.as_ref().unwrap();
+        assert_eq!(many_info.chunks.len(), MAX_INSPECT_CHUNKS);
+        assert!(many_info.has_iend);
+        assert_eq!(many_info.trailing_bytes, 5);
+        assert_eq!(many_rep.magic.as_deref(), Some("PNG image"));
     }
 }

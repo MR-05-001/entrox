@@ -156,8 +156,14 @@ fn run_keygen(args: KeygenArgs) -> Result<(), EntroxError> {
             let identity = AgeIdentity::generate()?;
             let pubkey = identity.to_recipient().encode();
             let secret_line = identity.to_secret_string();
-            let content =
-                zeroize::Zeroizing::new(format!("# public key: {pubkey}\n{}\n", *secret_line));
+            let mut content = zeroize::Zeroizing::new(String::with_capacity(
+                16 + pubkey.len() + 1 + secret_line.len() + 1,
+            ));
+            content.push_str("# public key: ");
+            content.push_str(&pubkey);
+            content.push('\n');
+            content.push_str(&secret_line);
+            content.push('\n');
             sensitive_output::publish_sensitive_new(&args.output, |file| {
                 file.write_all(content.as_bytes())
             })?;

@@ -51,7 +51,8 @@ pub fn generate_key_base64() -> Result<Zeroizing<String>, EntroxError> {
 /// Parse a Fernet key from standard 44-char URL-safe Base64 (or unpadded Base64url / 64-char hex).
 pub fn parse_key(raw_text: &str) -> Result<SecretBytes, EntroxError> {
     let trimmed = raw_text.trim();
-    let invalid = EntroxError::Usage("fernet key must be valid 44-char Base64url or 64-char hex");
+    let invalid =
+        EntroxError::Usage("fernet key must be valid 43/44-char Base64url or 64-char hex");
     let mut secret = SecretBytes::with_len(FERNET_KEY_BYTES);
     if trimmed.len() == 64 && trimmed.as_bytes().iter().all(u8::is_ascii_hexdigit) {
         for (dst, pair) in secret
