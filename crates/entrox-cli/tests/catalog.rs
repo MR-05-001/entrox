@@ -1,4 +1,3 @@
-use std::fs;
 use std::io::ErrorKind;
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -336,7 +335,7 @@ fn help_does_not_echo_a_renamed_executable_with_bidi_controls() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(original, &binary).unwrap();
     #[cfg(not(unix))]
-    fs::copy(original, &binary).unwrap();
+    std::fs::copy(original, &binary).unwrap();
 
     let mut help_command = Command::new(&binary);
     help_command.args(["decode", "--help"]);
