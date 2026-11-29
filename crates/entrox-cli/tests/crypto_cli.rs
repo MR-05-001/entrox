@@ -10,7 +10,9 @@ fn entrox_with_stdin(args: &[&str], stdin_bytes: &[u8]) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
+    if let Err(err) = child.stdin.take().unwrap().write_all(stdin_bytes) {
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe, "{err}");
+    }
     child.wait_with_output().unwrap()
 }
 
