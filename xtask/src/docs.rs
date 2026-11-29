@@ -17,7 +17,7 @@ pub fn render() -> String {
 pub fn render_all() -> Vec<(String, String)> {
     let mut docs = Vec::new();
 
-    let mut root_cmd = cli::Cli::command();
+    let mut root_cmd = cli::Cli::command().disable_help_subcommand(true);
     root_cmd.build();
 
     let mut root_buf = Vec::new();
@@ -90,7 +90,7 @@ pub fn render_envelope() -> String {
         ".TP\n.B kdf_salt (16 bytes)\nCSPRNG salt; MUST be zero when kdf_id = 00.\n",
         ".TP\n.B file_nonce (32 bytes)\nFresh per-file CSPRNG salt for HKDF-SHA256.\n",
         ".TP\n.B ext_len (2 bytes)\nu16 LE; v1 writers emit 0 and v1 readers reject non-zero values.\n",
-        ".TP\n.B key_commit (32 bytes)\nHKDF-SHA256(\"entrox-v1-commit\" || BLAKE3(header[0..70])), verified in constant time before payload decryption.\n",
+        ".TP\n.B key_commit (32 bytes)\nHKDF-SHA256(IKM=master_key, salt=file_nonce, info=\"entrox-v1-commit\" || BLAKE3(header[0..70])), verified in constant time before payload decryption.\n",
         ".SH KEY SCHEDULE AND CHUNK STREAM\n",
         "file_key = HKDF-SHA256(IKM=master_key, salt=file_nonce, info=\"entrox-v1\" || header_hash, L=32). ",
         "Chunk 0 binds header_hash as AAD; final-chunk nonce carries is_final = 1 with canonical EOF verification.\n",

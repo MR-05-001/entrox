@@ -58,6 +58,10 @@ jobs:
               exit 2
               ;;
           esac
+          if [ "$secs" -lt 1 ]; then
+            echo "fuzz duration must be at least 1 second: $secs" >&2
+            exit 2
+          fi
           mkdir -p fuzz/corpus/entx_decrypt
           cargo +nightly fuzz run entx_decrypt fuzz/corpus/entx_decrypt -- -max_total_time="$secs" -max_len=131072
       - name: Run age_decrypt fuzz smoke

@@ -194,8 +194,15 @@ pub fn analyze_bytes(data: &[u8]) -> ByteStats {
     };
 
     let ioc_az = if letter_count >= 2 {
-        let num: usize = letter_counts.iter().map(|&c| c * c.saturating_sub(1)).sum();
-        let den = letter_count * (letter_count - 1);
+        let num: u128 = letter_counts
+            .iter()
+            .map(|&c| {
+                let cu = c as u128;
+                cu * cu.saturating_sub(1)
+            })
+            .sum();
+        let lc = letter_count as u128;
+        let den = lc * (lc - 1);
         (num as f64) / (den as f64)
     } else {
         0.0
@@ -634,6 +641,18 @@ pub fn detect_format(prefix: &[u8], tail: Option<&[u8]>, complete: bool) -> Dete
     }
 
     fmt
+}
+
+/// Returns true for C0/DEL/C1 controls (except `\n`, `\r`, `\t`) or invisible BiDi/line-separator controls.
+pub fn is_unsafe_terminal_char(ch: char) -> bool {
+    (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
 }
 
 fn is_valid_jwt(text: &str) -> bool {

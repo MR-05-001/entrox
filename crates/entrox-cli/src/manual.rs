@@ -369,9 +369,16 @@ fn unescape_roff(input: &str) -> String {
                 chars.next();
                 out.push(' ');
             }
-            Some('\\') => {
+            Some('\\') | Some('e') => {
                 chars.next();
                 out.push('\\');
+            }
+            Some('_') => {
+                chars.next();
+                out.push('_');
+            }
+            Some('&') | Some('|') | Some('^') | Some('0') => {
+                chars.next();
             }
             Some('f') => {
                 chars.next();
@@ -380,6 +387,14 @@ fn unescape_roff(input: &str) -> String {
                         chars.next();
                         let _ = chars.next();
                         let _ = chars.next();
+                    }
+                    Some('[') => {
+                        chars.next();
+                        for ch in chars.by_ref() {
+                            if ch == ']' {
+                                break;
+                            }
+                        }
                     }
                     Some(_) => {
                         chars.next();
@@ -500,4 +515,16 @@ fn find_from(lines: &[&str], start: usize, needle: &str) -> Option<usize> {
         .skip(start.min(lines.len()))
         .find(|(_, line)| line.to_ascii_lowercase().contains(needle))
         .map(|(idx, _)| idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unescapes_roff_backslashes_fonts_and_zero_width_markers() {
+        assert_eq!(unescape_roff(r"\&.so path\e\-file\_a"), r".so path\-file_a");
+        assert_eq!(unescape_roff(r"\f[BI]bold\f[R]"), "bold");
+        assert_eq!(unescape_roff(r"\(aqyes\(dq"), "'yes\"");
+    }
 }

@@ -373,3 +373,46 @@ fn cli_t33_env_vars_and_t34_hint_validation_before_io() {
     let ambig_hint = entrox_with_stdin(&["auto", "--hint", "b64", "--json"], b"SGVsbG8h");
     assert_eq!(ambig_hint.status.code(), Some(4));
 }
+
+#[test]
+fn cli_audit_regressions_validation_filters_and_decoded_container_gates() {
+    for bad in [
+        &["auto", "--only", "sha256"][..],
+        &["auto", "--max-depth", "0"][..],
+        &["auto", "--max-nodes", "0"][..],
+        &["auto", "-j", "999"][..],
+    ] {
+        let res = entrox(bad);
+        assert_eq!(res.status.code(), Some(2), "args={bad:?}");
+    }
+
+    // Decoded Salted__ -> Unsupported (exit 4) with status == "unsupported".
+    let b64_salted = encode_layer(
+        "base64",
+        Direction::Encode,
+        None,
+        b"Salted__\x01\x02\x03\x04\x05\x06\x07\x08abcdefgh",
+    );
+    let unsup = entrox_with_stdin(&["auto", "--json"], &b64_salted);
+    assert_eq!(unsup.status.code(), Some(4));
+    let unsup_json: Value = serde_json::from_slice(&unsup.stdout).unwrap();
+    assert_eq!(unsup_json["status"], "unsupported");
+
+    // Decoded age container stays CryptoWall (exit 5) even with --min-confidence 0.40.
+    let recipient =
+        AgeRecipient::parse("age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p")
+            .unwrap();
+    let mut age_ct = Vec::new();
+    age_encrypt(
+        &AgeEncryptCredential::Recipients(vec![recipient]),
+        false,
+        b"hidden".as_slice(),
+        &mut age_ct,
+    )
+    .unwrap();
+    let b64_age = encode_layer("base64", Direction::Encode, None, &age_ct);
+    let crypto_res = entrox_with_stdin(&["auto", "--min-confidence", "0.40", "--json"], &b64_age);
+    assert_eq!(crypto_res.status.code(), Some(5));
+    let crypto_json: Value = serde_json::from_slice(&crypto_res.stdout).unwrap();
+    assert_eq!(crypto_json["status"], "crypto_wall");
+}

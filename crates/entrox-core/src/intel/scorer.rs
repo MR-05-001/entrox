@@ -1761,8 +1761,8 @@ fn deterministic_score(
         && dict_cov >= cfg.dict_cov_min
         && (avg_word_len >= 3.3 || stats.whitespace_ratio >= 0.05)
     {
-        let ratio_bonus =
-            ((dict_cov - cfg.dict_cov_min) / (1.0 - cfg.dict_cov_min)).clamp(0.0, 1.0);
+        let denom = (1.0 - cfg.dict_cov_min).max(1e-9);
+        let ratio_bonus = ((dict_cov - cfg.dict_cov_min) / denom).clamp(0.0, 1.0);
         return 0.80 + 0.18 * ratio_bonus;
     }
     if dict_cov >= 0.45 && stats.printable_ratio >= 0.95 {
@@ -1867,7 +1867,18 @@ pub fn holdout_text_quality(data: &[u8], cfg: &CalibratedConfig) -> Option<f64> 
     if data.len() < 16 {
         return None;
     }
-    let half = data.len() / 2;
+    let mut half = data.len() / 2;
+    if std::str::from_utf8(data).is_ok() {
+        while half < data.len() && (data[half] & 0b1100_0000) == 0b1000_0000 {
+            half += 1;
+        }
+        if half >= data.len() {
+            half = data.len() / 2;
+            while half > 0 && (data[half] & 0b1100_0000) == 0b1000_0000 {
+                half -= 1;
+            }
+        }
+    }
     let second_half = &data[half..];
     let term = score_terminal(second_half, None, true, cfg);
     Some(term.total)

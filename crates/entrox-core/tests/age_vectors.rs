@@ -6,9 +6,9 @@ use flate2::read::ZlibDecoder;
 use sha2::{Digest, Sha256};
 
 use entrox_core::crypto::age::{
-    decrypt_classified, encrypt_stream, parse_identities_reader, scrypt_memory_bytes,
-    AgeDecryptCredential, AgeEncryptCredential, AgeFailureKind, AgeIdentity, AgeRecipient,
-    ParsedAgeStream,
+    decrypt_classified, encrypt_stream, encrypt_stream_with_limits, parse_identities_reader,
+    scrypt_memory_bytes, AgeDecryptCredential, AgeEncryptCredential, AgeFailureKind, AgeIdentity,
+    AgeRecipient, ParsedAgeStream,
 };
 use entrox_core::crypto::DEFAULT_MAX_MEMORY_BYTES;
 use entrox_core::error::Guardrail;
@@ -254,4 +254,22 @@ fn age_keygen_recipient_and_scrypt_round_trips_and_bounds() {
         .unwrap_err();
     assert!(matches!(err, EntroxError::Guardrail(Guardrail::KdfLimit)));
     assert_eq!(err.exit_code(), 6);
+
+    // Encrypt-side scrypt limit enforcement rejects oversized work factor before KDF derivation.
+    let enc_err = encrypt_stream_with_limits(
+        &AgeEncryptCredential::Passphrase {
+            passphrase: pass,
+            log_n: Some(15), // 32 MiB
+        },
+        false,
+        1024 * 1024, // 1 MiB cap
+        false,
+        b"data".as_slice(),
+        Vec::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        enc_err,
+        EntroxError::Guardrail(Guardrail::KdfLimit)
+    ));
 }

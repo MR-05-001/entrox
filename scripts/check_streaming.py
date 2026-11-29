@@ -81,7 +81,7 @@ def windows_peak_working_set(process):
     peak = 0
     deadline = time.monotonic() + TIMEOUT_SECONDS
     try:
-        while process.poll() is None:
+        while True:
             counters = Counters()
             counters.cb = ctypes.sizeof(counters)
             if memory_info(handle, ctypes.byref(counters), counters.cb):
@@ -90,6 +90,8 @@ def windows_peak_working_set(process):
                 error = ctypes.get_last_error()
                 if process.poll() is None:
                     raise ctypes.WinError(error)
+            if process.poll() is not None:
+                break
             if time.monotonic() >= deadline:
                 raise TimeoutError("Entrox streaming benchmark timed out")
             time.sleep(0.01)

@@ -175,7 +175,7 @@ pub struct BudgetSnapshot {
 }
 
 /// Shared cooperative cancellation and atomic RAM ledger (§7.2 / V4).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct BudgetLedger {
     current_mem: Arc<AtomicUsize>,
     peak_mem: Arc<AtomicUsize>,
@@ -191,7 +191,13 @@ pub struct BudgetLedger {
 impl BudgetLedger {
     pub fn new(max_memory_bytes: usize, max_nodes: usize, timeout: Option<Duration>) -> Self {
         let started = Instant::now();
-        let deadline = timeout.and_then(|d| if d.is_zero() { None } else { Some(started + d) });
+        let deadline = timeout.and_then(|d| {
+            if d.is_zero() {
+                None
+            } else {
+                started.checked_add(d)
+            }
+        });
         Self {
             current_mem: Arc::new(AtomicUsize::new(0)),
             peak_mem: Arc::new(AtomicUsize::new(0)),
@@ -203,6 +209,15 @@ impl BudgetLedger {
             deadline,
             started,
         }
+    }
+
+    pub fn max_memory_bytes(&self) -> usize {
+        self.max_memory_bytes
+    }
+
+    pub fn remaining_nodes(&self) -> usize {
+        self.max_nodes
+            .saturating_sub(self.nodes.load(Ordering::Acquire))
     }
 
     pub fn try_reserve_mem(&self, bytes: usize) -> Result<MemReservation, EntroxError> {

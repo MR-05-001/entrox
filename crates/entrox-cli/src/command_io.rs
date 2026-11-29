@@ -16,12 +16,18 @@ pub(super) fn stdin_if_connected() -> io::Result<io::Stdin> {
     let stdin = io::stdin();
     #[cfg(windows)]
     require_handle(stdin.as_raw_handle())?;
+    #[cfg(unix)]
+    require_unix_fd(&stdin)?;
     Ok(stdin)
 }
 
 pub(super) fn open_regular_file(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    file_output::require_file_spelling(path).map_err(|_| non_regular_input())?;
     require_regular_input(std::fs::metadata(path)?)?;
     let file = open_named_input(path)?;
+    #[cfg(windows)]
+    require_windows_disk_file(&file)?;
     require_regular_input(file.metadata()?)?;
     #[cfg(unix)]
     clear_nonblocking(&file)?;
@@ -32,7 +38,21 @@ pub(super) fn stdout() -> io::Result<io::Stdout> {
     let stdout = io::stdout();
     #[cfg(windows)]
     require_handle(stdout.as_raw_handle())?;
+    #[cfg(unix)]
+    require_unix_fd(&stdout)?;
     Ok(stdout)
+}
+
+#[cfg(unix)]
+fn require_unix_fd(fd: &impl std::os::fd::AsFd) -> io::Result<()> {
+    rustix::fs::fstat(fd).map_err(|err| {
+        if err == rustix::io::Errno::BADF {
+            io::Error::from(ErrorKind::NotConnected)
+        } else {
+            io::Error::from(err)
+        }
+    })?;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -40,6 +60,19 @@ fn require_handle(handle: RawHandle) -> io::Result<()> {
     // A detached process can have a null or invalid standard handle.
     if handle.is_null() || handle.addr() == usize::MAX {
         return Err(io::Error::from(ErrorKind::NotConnected));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn require_windows_disk_file(file: &File) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK};
+
+    // SAFETY: `file` holds a live OS file handle.
+    let ftype = unsafe { GetFileType(file.as_raw_handle() as HANDLE) };
+    if ftype != FILE_TYPE_DISK {
+        return Err(non_regular_input());
     }
     Ok(())
 }
@@ -52,19 +85,20 @@ pub(super) fn read<T>(
     with_reader(file.as_ref(), read)
 }
 
-fn open_input(path: &Path) -> io::Result<Option<File>> {
+pub(super) fn open_input(path: &Path) -> io::Result<Option<File>> {
     if is_stdio(path) {
         return Ok(None);
     }
     Ok(Some(open_regular_file(path)?))
 }
 
+fn non_regular_input() -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, "input must be a regular file")
+}
+
 fn require_regular_input(metadata: std::fs::Metadata) -> io::Result<()> {
     if !metadata.is_file() {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "input must be a regular file",
-        ));
+        return Err(non_regular_input());
     }
     Ok(())
 }
@@ -73,10 +107,10 @@ fn require_regular_input(metadata: std::fs::Metadata) -> io::Result<()> {
 fn open_named_input(path: &Path) -> io::Result<File> {
     use rustix::fs::{self, Mode, OFlags};
 
-    // If the name changes between metadata and open, opening a FIFO must not block.
+    // If the name changes between metadata and open, opening a FIFO or TTY must not block or attach a ctty.
     let fd = fs::open(
         path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY,
         Mode::empty(),
     )?;
     Ok(File::from(fd))

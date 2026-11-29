@@ -353,4 +353,37 @@ fn credentials_env_stdin_password_and_kdf_bounds_behave_per_spec() {
         bad_hdr_path.to_str().unwrap(),
     ]);
     assert_eq!(dos_res.status.code(), Some(6));
+
+    // --envelope age encrypt obeys --max-memory before KDF derivation (exit 6).
+    let age_cap = entrox(&[
+        "encrypt",
+        "--envelope",
+        "age",
+        "--kdf-iter",
+        "15",
+        "--max-memory",
+        "1MiB",
+        "--password",
+        "swordfish",
+        "-i",
+        in_file.to_str().unwrap(),
+    ]);
+    assert_eq!(age_cap.status.code(), Some(6));
+
+    // --envelope age --algo x25519 without --pubkey fails fast with exit 2.
+    let age_algo_err = entrox(&["encrypt", "--envelope", "age", "--algo", "x25519"]);
+    assert_eq!(age_algo_err.status.code(), Some(2));
+
+    // decrypt refuses existing named output before missing-credentials / KDF checks (exit 1).
+    let pre_existing_out = dir.path().join("already_there.txt");
+    fs::write(&pre_existing_out, b"keep-me").unwrap();
+    let dec_fast_fail = entrox(&[
+        "decrypt",
+        "-i",
+        age_ct.to_str().unwrap(),
+        "-o",
+        pre_existing_out.to_str().unwrap(),
+    ]);
+    assert_eq!(dec_fast_fail.status.code(), Some(1));
+    assert_eq!(fs::read(&pre_existing_out).unwrap(), b"keep-me");
 }

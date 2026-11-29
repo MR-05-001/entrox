@@ -2,8 +2,11 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 
+use serde::Serialize;
+
 /// A resource guardrail that can cross a `Read` or `Write` boundary inside an I/O error.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Guardrail {
     Decompression,
     SourceInput,

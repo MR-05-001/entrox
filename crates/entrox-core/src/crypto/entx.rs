@@ -489,7 +489,7 @@ fn validate_decrypt_kdf(
     }
 }
 
-fn validate_encrypt_kdf(
+pub fn validate_encrypt_kdf(
     spec: EntxKdfSpec,
     max_memory_bytes: u64,
     allow_expensive_kdf: bool,

@@ -5,11 +5,14 @@ use std::time::Duration;
 use entrox_core::crypto::age::{encrypt_stream as age_encrypt, AgeEncryptCredential, AgeRecipient};
 use entrox_core::error::{EntroxError, Guardrail};
 use entrox_core::intel::sampler::SampledInput;
+use entrox_core::intel::scorer::{holdout_text_quality, score_terminal};
 use entrox_core::intel::solver::{
     analyze_sampled, solve_auto, validate_auto_options, SolverOptions,
 };
 use entrox_core::intel::stats::{analyze_bytes, detect_format};
-use entrox_core::intel::{AnalysisStatus, CalibratedConfig, EncryptedKind};
+use entrox_core::intel::{
+    AnalysisStatus, BudgetLedger, CalibratedConfig, EncryptedKind, OutputKind,
+};
 use entrox_core::registry::Operation;
 use entrox_core::traits::{Direction, Execution};
 use entrox_core::DEFAULT_MAX_EXPANDED_BYTES;
@@ -542,4 +545,205 @@ fn t21_min40_t22_all_caesar_t24_zip_bomb_and_t33_overlapping_alphabets() {
     assert_eq!(res_overlap.status, AnalysisStatus::Solved);
     assert_eq!(out_overlap, overlap_plain);
     assert_eq!(res_overlap.results[0].chain[0].op, "hex");
+}
+
+#[test]
+fn audit_regressions_solver_options_security_gates_and_utf8_safety() {
+    // 1. --only rejects ManualOnly, max_depth=0, max_nodes=0, threads > 256.
+    for bad in [
+        SolverOptions {
+            only: Some(vec![Operation::Sha256]),
+            ..SolverOptions::default()
+        },
+        SolverOptions {
+            max_depth: 0,
+            ..SolverOptions::default()
+        },
+        SolverOptions {
+            max_nodes: 0,
+            ..SolverOptions::default()
+        },
+        SolverOptions {
+            threads: 257,
+            ..SolverOptions::default()
+        },
+    ] {
+        assert!(matches!(
+            validate_auto_options(&bad),
+            Err(EntroxError::Usage(_))
+        ));
+    }
+
+    // 2. Decoded Unsupported container (base64(Salted__)) returns AnalysisStatus::Unsupported.
+    let b64_salted = apply_step(
+        "base64",
+        Direction::Encode,
+        None,
+        b"Salted__\x01\x02\x03\x04\x05\x06\x07\x08ciphertext_bytes",
+    );
+    let mut s_unsup = SampledInput::from_bytes(&b64_salted);
+    let res_unsup = solve_auto(&mut s_unsup, &SolverOptions::default(), None).unwrap();
+    assert_eq!(res_unsup.status, AnalysisStatus::Unsupported);
+    assert_eq!(res_unsup.exit_code, 4);
+
+    // 3. Decoded CryptoWall cannot be bypassed with --min-confidence 0.40.
+    let recipient =
+        AgeRecipient::parse("age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p")
+            .unwrap();
+    let mut age_ct = Vec::new();
+    age_encrypt(
+        &AgeEncryptCredential::Recipients(vec![recipient]),
+        false,
+        b"secret message inside age".as_slice(),
+        &mut age_ct,
+    )
+    .unwrap();
+    let b64_age = apply_step("base64", Direction::Encode, None, &age_ct);
+    let mut s_low_conf = SampledInput::from_bytes(&b64_age);
+    let res_low_conf = solve_auto(
+        &mut s_low_conf,
+        &SolverOptions {
+            min_confidence: 0.40,
+            ..SolverOptions::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(res_low_conf.status, AnalysisStatus::CryptoWall);
+    assert_eq!(res_low_conf.exit_code, 5);
+
+    // 4. Guardrail with hint == None keeps hint_matched_first_layer == None.
+    let mut s_mem = SampledInput::from_bytes(b"SGVsbG8gd29ybGQ=");
+    let mem_res = solve_auto(
+        &mut s_mem,
+        &SolverOptions {
+            max_memory_bytes: 32,
+            ..SolverOptions::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(mem_res.status, AnalysisStatus::Guardrail);
+    assert_eq!(mem_res.hint_matched_first_layer, None);
+
+    // 5. terminal_safe blocks <=2% C0/C1 escapes, BiDi controls, and late binary tails while keeping split UTF-8 valid.
+    let esc_text = format!(
+        "{} \x1b]52;c;ZGF0YQ==\x07",
+        "Clean ASCII prose with many ordinary words and predictable frequency. ".repeat(20)
+    );
+    let b64_esc = apply_step("base64", Direction::Encode, None, esc_text.as_bytes());
+    let mut s_esc = SampledInput::from_bytes(&b64_esc);
+    let esc_out = solve_auto(&mut s_esc, &SolverOptions::default(), None).unwrap();
+    assert_eq!(esc_out.status, AnalysisStatus::Solved);
+    assert!(!esc_out.results[0].terminal_safe);
+
+    let bidi_text = format!(
+        "{}\u{202E}reversed\u{2069}",
+        "English text with ordinary structure and safe ASCII words cleanly repeated. ".repeat(4)
+    );
+    let b64_bidi = apply_step("base64", Direction::Encode, None, bidi_text.as_bytes());
+    let mut s_bidi = SampledInput::from_bytes(&b64_bidi);
+    let bidi_out = solve_auto(&mut s_bidi, &SolverOptions::default(), None).unwrap();
+    assert_eq!(bidi_out.status, AnalysisStatus::Solved);
+    assert!(!bidi_out.results[0].terminal_safe);
+    assert!(!bidi_out.results[0]
+        .output
+        .preview
+        .as_deref()
+        .unwrap()
+        .contains('\u{202E}'));
+
+    let mut late_bin = long_english().repeat(800);
+    late_bin.extend_from_slice(b"\xff\xfe\x00");
+    let b64_late = apply_step("base64", Direction::Encode, None, &late_bin);
+    let mut s_late = SampledInput::from_bytes(&b64_late);
+    let late_out = solve_auto(
+        &mut s_late,
+        &SolverOptions {
+            timeout: None,
+            ..SolverOptions::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(late_out.status, AnalysisStatus::Solved);
+    assert_eq!(late_out.results[0].output.kind, OutputKind::Binary);
+    assert!(!late_out.results[0].terminal_safe);
+
+    // Multi-byte UTF-8 boundary right across preview byte 4096 stays OutputKind::Text & terminal_safe!
+    let mut utf8_text = "word ".repeat(819); // 4095 bytes
+    utf8_text.push('é'); // 2 bytes spanning 4095..4097
+    utf8_text.push_str(&" clean english words repeated for high dictionary confidence".repeat(4));
+    let b64_utf8 = apply_step("base64", Direction::Encode, None, utf8_text.as_bytes());
+    let mut s_utf8 = SampledInput::from_bytes(&b64_utf8);
+    let utf8_out = solve_auto(&mut s_utf8, &SolverOptions::default(), None).unwrap();
+    assert_eq!(utf8_out.status, AnalysisStatus::Solved);
+    assert_eq!(utf8_out.results[0].output.kind, OutputKind::Text);
+    assert!(utf8_out.results[0].terminal_safe);
+
+    // 6. Small (<= 64 KiB) compressed stream expanding past TRIAL_OUTPUT_CAP (4 MiB) succeeds when max_expansion permits.
+    let big_text = "Security teams inspect clean decoded English sentences daily.\n".repeat(80_000); // ~5 MiB
+    assert!(big_text.len() > 4 * 1024 * 1024);
+    let gz_big_text = apply_step("gzip", Direction::Compress, None, big_text.as_bytes());
+    assert!(gz_big_text.len() < 64 * 1024);
+    let mut s_big_ok = SampledInput::from_bytes(&gz_big_text);
+    let mut big_recovered = Vec::new();
+    let big_res = solve_auto(
+        &mut s_big_ok,
+        &SolverOptions {
+            max_expansion: 10_000,
+            timeout: None,
+            ..SolverOptions::default()
+        },
+        Some(&mut big_recovered),
+    )
+    .unwrap();
+    assert_eq!(big_res.status, AnalysisStatus::Solved);
+    assert_eq!(big_recovered, big_text.as_bytes());
+
+    // 7. Extreme config dict_cov_min = 1.0 never yields NaN, extreme Duration::MAX does not panic, and multi-byte holdout is valid.
+    let cfg_one = CalibratedConfig {
+        dict_cov_min: 1.0,
+        ..CalibratedConfig::default()
+    };
+    let sc = score_terminal(long_english(), None, true, &cfg_one);
+    assert!(sc.total.is_finite());
+    let _ledger = BudgetLedger::new(1024, 10, Some(Duration::MAX));
+    let mut mb = "abc ".repeat(4);
+    mb.pop();
+    mb.push('é'); // straddles midpoint cleanly
+    mb.push_str(" defg hijk");
+    assert!(holdout_text_quality(mb.as_bytes(), &CalibratedConfig::default()).is_some());
+
+    // 8. Same-length mid-replay overwrite that causes early decoder abort still surfaces Io error.
+    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let gz_path = dir.path().join("early_mutate.b64");
+    let big_b64 = apply_step(
+        "base64",
+        Direction::Encode,
+        None,
+        &long_english().repeat(800),
+    );
+    std::fs::write(&gz_path, &big_b64).unwrap();
+    {
+        use std::io::{Seek, SeekFrom};
+        let f = OpenOptions::new().read(true).open(&gz_path).unwrap();
+        let mut sampled_early = SampledInput::from_file(f, None).unwrap();
+        {
+            let mut w = OpenOptions::new().write(true).open(&gz_path).unwrap();
+            w.seek(SeekFrom::Start(0)).unwrap();
+            w.write_all(b"!!!!").unwrap();
+            w.flush().unwrap();
+        }
+        let early_err = solve_auto(
+            &mut sampled_early,
+            &SolverOptions {
+                timeout: None,
+                ..SolverOptions::default()
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(early_err, EntroxError::Io(_)));
+    }
 }

@@ -12,7 +12,8 @@ use crate::intel::scorer::{
     weak_layer_confidence, TerminalScore,
 };
 use crate::intel::stats::{
-    analyze_bytes, detect_format, has_html_entity, has_valid_percent_encoding, AlphabetClass,
+    analyze_bytes, detect_format, has_html_entity, has_valid_percent_encoding,
+    is_unsafe_terminal_char, AlphabetClass,
 };
 use crate::intel::{
     AnalysisStatus, BudgetLedger, BudgetSnapshot, CalibratedConfig, ChainStep, DetectedFormat,
@@ -98,6 +99,8 @@ pub struct AutoResultEntry {
     pub encrypted: Option<EncryptedKind>,
     #[serde(skip)]
     pub unsupported: Option<&'static str>,
+    #[serde(skip)]
+    pub terminal_safe: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -132,11 +135,29 @@ pub fn validate_auto_options(opts: &SolverOptions) -> Result<(), EntroxError> {
             "--min-confidence must be between 0.0 and 1.0",
         ));
     }
+    if opts.max_depth == 0 {
+        return Err(EntroxError::Usage("--max-depth must be at least 1"));
+    }
+    if opts.max_nodes == 0 {
+        return Err(EntroxError::Usage("--max-nodes must be at least 1"));
+    }
     if opts.top == 0 {
         return Err(EntroxError::Usage("--top must be at least 1"));
     }
     if opts.beam_width == 0 {
         return Err(EntroxError::Usage("--beam-width must be at least 1"));
+    }
+    if opts.threads > 256 {
+        return Err(EntroxError::Usage("--threads must not exceed 256"));
+    }
+    if let Some(only) = &opts.only {
+        if only.iter().any(|op| {
+            op.spec().solver_tier != SolverTier::Tier1Fast || auto_direction(*op).is_none()
+        }) {
+            return Err(EntroxError::Usage(
+                "--only operations must support auto decoding or decompression",
+            ));
+        }
     }
     if let Some(hint) = opts.hint {
         let eligible =
@@ -289,24 +310,42 @@ pub fn solve_auto(
             break;
         }
 
-        let results: Vec<ExpansionOutcome> = pool.install(|| {
-            tasks
+        let remaining_nodes = ledger.remaining_nodes();
+        if remaining_nodes == 0 {
+            break;
+        }
+        let active_tasks = &tasks[..tasks.len().min(remaining_nodes)];
+        let results: Vec<(usize, Operation, ExpansionOutcome)> = pool.install(|| {
+            active_tasks
                 .par_iter()
                 .map(|&(parent_idx, op)| {
-                    expand_single(&beam[parent_idx], op, max_output_bytes, &ledger, opts)
+                    (
+                        parent_idx,
+                        op,
+                        expand_single(&beam[parent_idx], op, max_output_bytes, &ledger, opts),
+                    )
                 })
                 .collect()
         });
 
         let mut next_layer: Vec<SearchNode> = Vec::new();
-        for outcome in results {
-            match outcome {
-                ExpansionOutcome::Skip => {}
+        let mut contended: Vec<(usize, Operation)> = Vec::new();
+        let mut guardrailed_hashes: Vec<[u8; 32]> = Vec::new();
+        let mut push_outcome =
+            |parent_idx: usize, outcome: ExpansionOutcome, timed_out_flag: &mut bool| match outcome
+            {
+                ExpansionOutcome::Skip => false,
+                ExpansionOutcome::MemContention => true,
                 ExpansionOutcome::Timeout => {
-                    timed_out = true;
+                    *timed_out_flag = true;
+                    false
                 }
                 ExpansionOutcome::Guardrail(g) => {
                     saw_guardrail = Some(g);
+                    if matches!(g, Guardrail::ExpansionBudget | Guardrail::Decompression) {
+                        guardrailed_hashes.push(beam[parent_idx].sample_hash);
+                    }
+                    false
                 }
                 ExpansionOutcome::Nodes(nodes) => {
                     for node in nodes {
@@ -315,6 +354,32 @@ pub fn solve_auto(
                             next_layer.push(node);
                         }
                     }
+                    false
+                }
+            };
+        for (parent_idx, op, outcome) in results {
+            if push_outcome(parent_idx, outcome, &mut timed_out) {
+                contended.push((parent_idx, op));
+            }
+        }
+        for (parent_idx, op) in contended {
+            if timed_out {
+                break;
+            }
+            let outcome = expand_single_with_claim(
+                &beam[parent_idx],
+                op,
+                max_output_bytes,
+                &ledger,
+                opts,
+                false,
+            );
+            let _ = push_outcome(parent_idx, outcome, &mut timed_out);
+        }
+        for h in guardrailed_hashes {
+            for cand in &mut candidates {
+                if cand.sample_hash == h {
+                    cand.had_expansion_guardrail = true;
                 }
             }
         }
@@ -336,32 +401,42 @@ pub fn solve_auto(
         }
     }
 
-    if let Some(g) = saw_guardrail {
-        if candidates
-            .iter()
-            .all(|c| c.steps.is_empty() || c.chain_score < opts.min_confidence)
-        {
-            return Ok(AutoOutcome {
-                status: AnalysisStatus::Guardrail,
-                exit_code: 6,
-                input_bytes: sampled.windows.total_bytes,
-                input_blake3: sampled.windows.blake3_hex.clone(),
-                hint_tried,
-                hint_matched_first_layer: Some(false),
-                short_input_notice: false,
-                results: Vec::new(),
-                warnings: vec![g.to_string()],
-                budget: ledger.snapshot(),
-                guardrail: Some(g),
-            });
+    if !timed_out {
+        if let Some(g) = saw_guardrail {
+            if candidates.iter().all(|c| {
+                c.steps.is_empty()
+                    || c.had_expansion_guardrail
+                    || c.chain_score < opts.min_confidence
+            }) {
+                return Ok(AutoOutcome {
+                    status: AnalysisStatus::Guardrail,
+                    exit_code: 6,
+                    input_bytes: sampled.windows.total_bytes,
+                    input_blake3: sampled.windows.blake3_hex.clone(),
+                    hint_tried,
+                    hint_matched_first_layer: opts.hint.map(|_| false),
+                    short_input_notice: false,
+                    results: Vec::new(),
+                    warnings: vec![g.to_string()],
+                    budget: ledger.snapshot(),
+                    guardrail: Some(g),
+                });
+            }
         }
     }
 
     // Separate non-empty transform chains cleanly from raw root (keep root if it's already solved plaintext/container).
     sort_nodes_deterministically(&mut candidates);
 
+    struct TempSpool(tempfile::NamedTempFile);
+    impl Drop for TempSpool {
+        fn drop(&mut self) {
+            let _ = self.0.as_file().set_len(0);
+        }
+    }
+
     // Verify top candidates via full-stream replay (§7.1).
-    let mut verified_entries: Vec<(AutoResultEntry, Option<tempfile::NamedTempFile>)> = Vec::new();
+    let mut verified_entries: Vec<(AutoResultEntry, Option<TempSpool>)> = Vec::new();
     let max_verify = opts.top.max(3);
     for node in candidates.iter() {
         if verified_entries.len() >= max_verify {
@@ -371,13 +446,14 @@ pub fn solve_auto(
         if node.steps.is_empty() && node.chain_score < opts.min_confidence && candidates.len() > 1 {
             continue;
         }
-        let mut spool = tempfile::NamedTempFile::new()?;
-        match sampled.replay_chain(&node.steps, max_output_bytes, &ledger, spool.as_file_mut()) {
+        let mut spool = TempSpool(tempfile::NamedTempFile::new()?);
+        match sampled.replay_chain(
+            &node.steps,
+            max_output_bytes,
+            &ledger,
+            spool.0.as_file_mut(),
+        ) {
             Ok(replay) => {
-                // Re-score small outputs or check window consistency on verified payload.
-                if !node.steps.is_empty() && !sampled.windows.complete_in_prefix {
-                    // Confirm middle/tail consistency on multi-chunk inputs: replay already verified EOF of every decoder!
-                }
                 let entry = build_result_entry(verified_entries.len() + 1, node, &replay, true);
                 verified_entries.push((entry, Some(spool)));
             }
@@ -388,7 +464,7 @@ pub fn solve_auto(
                     input_bytes: sampled.windows.total_bytes,
                     input_blake3: sampled.windows.blake3_hex.clone(),
                     hint_tried,
-                    hint_matched_first_layer: Some(false),
+                    hint_matched_first_layer: opts.hint.map(|_| false),
                     short_input_notice: false,
                     results: Vec::new(),
                     warnings: vec![g.to_string()],
@@ -401,7 +477,10 @@ pub fn solve_auto(
                 break;
             }
             Err(EntroxError::Io(e))
-                if {
+                if !matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                ) || {
                     let msg = e.to_string();
                     msg.contains("input file changed")
                         || msg.contains("input changed")
@@ -410,10 +489,11 @@ pub fn solve_auto(
             {
                 return Err(EntroxError::Io(e));
             }
-            Err(_) => {
+            Err(EntroxError::Io(_)) => {
                 // Replay mismatch on this candidate (e.g. corrupt tail after 64 KiB sample): advance to next finalist (§7.1).
                 continue;
             }
+            Err(other) => return Err(other),
         }
     }
 
@@ -427,26 +507,69 @@ pub fn solve_auto(
                 && (n.terminal.format.encrypted.is_some()
                     || n.terminal.format.unsupported_container.is_some())
         }) {
-            let mut spool = tempfile::NamedTempFile::new()?;
-            if let Ok(replay) = sampled.replay_chain(
+            let mut spool = TempSpool(tempfile::NamedTempFile::new()?);
+            match sampled.replay_chain(
                 &container_node.steps,
                 max_output_bytes,
                 &ledger,
-                spool.as_file_mut(),
+                spool.0.as_file_mut(),
             ) {
-                let entry =
-                    build_result_entry(verified_entries.len() + 1, container_node, &replay, true);
-                verified_entries.push((entry, Some(spool)));
+                Ok(replay) => {
+                    let entry = build_result_entry(
+                        verified_entries.len() + 1,
+                        container_node,
+                        &replay,
+                        true,
+                    );
+                    verified_entries.push((entry, Some(spool)));
+                }
+                Err(EntroxError::Guardrail(g)) => {
+                    return Ok(AutoOutcome {
+                        status: AnalysisStatus::Guardrail,
+                        exit_code: 6,
+                        input_bytes: sampled.windows.total_bytes,
+                        input_blake3: sampled.windows.blake3_hex.clone(),
+                        hint_tried,
+                        hint_matched_first_layer: opts.hint.map(|_| false),
+                        short_input_notice: false,
+                        results: Vec::new(),
+                        warnings: vec![g.to_string()],
+                        budget: ledger.snapshot(),
+                        guardrail: Some(g),
+                    });
+                }
+                Err(EntroxError::Timeout) => {
+                    timed_out = true;
+                }
+                Err(EntroxError::Io(e))
+                    if !matches!(
+                        e.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                    ) || {
+                        let msg = e.to_string();
+                        msg.contains("input file changed")
+                            || msg.contains("input changed")
+                            || msg.contains("grew")
+                    } =>
+                {
+                    return Err(EntroxError::Io(e));
+                }
+                Err(EntroxError::Io(_)) => {}
+                Err(other) => return Err(other),
             }
         }
     }
 
+    let solved_clear = verified_entries.iter().any(|(e, _)| {
+        !e.chain.is_empty()
+            && e.encrypted.is_none()
+            && e.unsupported.is_none()
+            && e.confidence >= opts.min_confidence.max(DEFAULT_MIN_CONFIDENCE)
+    });
+
     // If root itself was an encrypted/unsupported container and no peeled candidate solved it:
     if let Some(enc_kind) = root_encrypted {
-        let solved_above = verified_entries
-            .first()
-            .is_some_and(|(e, _)| !e.chain.is_empty() && e.confidence >= opts.min_confidence);
-        if !solved_above {
+        if !solved_clear {
             return Ok(AutoOutcome {
                 status: AnalysisStatus::CryptoWall,
                 exit_code: 5,
@@ -467,10 +590,10 @@ pub fn solve_auto(
         }
     }
 
-    // Also check if a verified decoded candidate exposed a supported encrypted container (e.g. base64(age)).
+    // Check if a verified decoded candidate exposed a supported encrypted container (e.g. base64(age)).
     if let Some((enc_entry, _)) = verified_entries.iter().find(|(e, _)| e.encrypted.is_some()) {
         let enc_kind = enc_entry.encrypted.expect("checked");
-        if verified_entries[0].0.confidence < opts.min_confidence {
+        if !solved_clear {
             return Ok(AutoOutcome {
                 status: AnalysisStatus::CryptoWall,
                 exit_code: 5,
@@ -496,10 +619,7 @@ pub fn solve_auto(
     }
 
     if let Some(unsup) = root_unsupported {
-        let solved_above = verified_entries
-            .first()
-            .is_some_and(|(e, _)| !e.chain.is_empty() && e.confidence >= opts.min_confidence);
-        if !solved_above {
+        if !solved_clear {
             return Ok(AutoOutcome {
                 status: AnalysisStatus::Unsupported,
                 exit_code: 4,
@@ -510,6 +630,33 @@ pub fn solve_auto(
                 short_input_notice: false,
                 results: Vec::new(),
                 warnings: vec![format!("recognized unsupported format: {unsup}")],
+                budget: ledger.snapshot(),
+                guardrail: None,
+            });
+        }
+    }
+
+    if let Some((unsup_entry, _)) = verified_entries
+        .iter()
+        .find(|(e, _)| e.unsupported.is_some())
+    {
+        let unsup = unsup_entry.unsupported.expect("checked");
+        if !solved_clear {
+            return Ok(AutoOutcome {
+                status: AnalysisStatus::Unsupported,
+                exit_code: 4,
+                input_bytes: sampled.windows.total_bytes,
+                input_blake3: sampled.windows.blake3_hex.clone(),
+                hint_tried,
+                hint_matched_first_layer: opts.hint.map(|h| {
+                    unsup_entry
+                        .chain_steps
+                        .first()
+                        .is_some_and(|s| s.operation == h)
+                }),
+                short_input_notice: false,
+                results: vec![unsup_entry.clone()],
+                warnings: vec![format!("decoded layer is an unsupported format: {unsup}")],
                 budget: ledger.snapshot(),
                 guardrail: None,
             });
@@ -547,13 +694,13 @@ pub fn solve_auto(
 
     let mut warnings = Vec::new();
     let best_conf = verified_entries.first().map_or(0.0, |(e, _)| e.confidence);
-    let second_conf = verified_entries.get(1).map_or(0.0, |(e, _)| e.confidence);
 
     let is_solved = if let Some((best, _)) = verified_entries.first() {
-        let near_tie = verified_entries.len() >= 2
-            && (best_conf - second_conf) <= opts.config.ambiguity_margin
-            && best.chain_steps != verified_entries[1].0.chain_steps
-            && best.output.blake3 != verified_entries[1].0.output.blake3;
+        let near_tie = verified_entries.iter().skip(1).any(|(other, _)| {
+            (best_conf - other.confidence) <= opts.config.ambiguity_margin
+                && best.chain_steps != other.chain_steps
+                && best.output.blake3 != other.output.blake3
+        });
         best.confidence >= opts.min_confidence && !near_tie
     } else {
         false
@@ -562,8 +709,8 @@ pub fn solve_auto(
     if is_solved {
         let (_, best_spool_opt) = &mut verified_entries[0];
         if let (Some(dst), Some(spool)) = (verified_output, best_spool_opt.as_mut()) {
-            spool.as_file_mut().seek(SeekFrom::Start(0))?;
-            io::copy(spool.as_file_mut(), dst)?;
+            spool.0.as_file_mut().seek(SeekFrom::Start(0))?;
+            io::copy(spool.0.as_file_mut(), dst)?;
             dst.flush()?;
         }
         let entries: Vec<AutoResultEntry> = verified_entries
@@ -866,6 +1013,7 @@ struct SearchNode {
 
 enum ExpansionOutcome {
     Skip,
+    MemContention,
     Timeout,
     Guardrail(Guardrail),
     Nodes(Vec<SearchNode>),
@@ -877,6 +1025,17 @@ fn expand_single(
     max_output_bytes: u64,
     ledger: &BudgetLedger,
     opts: &SolverOptions,
+) -> ExpansionOutcome {
+    expand_single_with_claim(parent, op, max_output_bytes, ledger, opts, true)
+}
+
+fn expand_single_with_claim(
+    parent: &SearchNode,
+    op: Operation,
+    max_output_bytes: u64,
+    ledger: &BudgetLedger,
+    opts: &SolverOptions,
+    retry_mem_parallel: bool,
 ) -> ExpansionOutcome {
     if let Err(err) = ledger.try_claim_node() {
         return match err {
@@ -893,8 +1052,24 @@ fn expand_single(
             let Some(dir) = auto_direction(op) else {
                 return ExpansionOutcome::Skip;
             };
-            expand_deterministic(parent, op, dir, max_output_bytes, ledger, opts)
+            expand_deterministic(
+                parent,
+                op,
+                dir,
+                max_output_bytes,
+                ledger,
+                opts,
+                retry_mem_parallel,
+            )
         }
+    }
+}
+
+fn cancel_outcome(err: EntroxError) -> ExpansionOutcome {
+    match err {
+        EntroxError::Timeout => ExpansionOutcome::Timeout,
+        EntroxError::Guardrail(g) => ExpansionOutcome::Guardrail(g),
+        _ => ExpansionOutcome::Skip,
     }
 }
 
@@ -905,6 +1080,7 @@ fn expand_deterministic(
     max_output_bytes: u64,
     ledger: &BudgetLedger,
     opts: &SolverOptions,
+    retry_mem_parallel: bool,
 ) -> ExpansionOutcome {
     let prefix_slice = trial_slice(&parent.sample, op, parent.complete_sample);
     if prefix_slice.is_empty() {
@@ -916,14 +1092,17 @@ fn expand_deterministic(
         Err(_) => return ExpansionOutcome::Skip,
     };
 
-    let trial_cap = if parent.is_root_bytes {
-        max_output_bytes.min(TRIAL_OUTPUT_CAP as u64)
-    } else {
-        TRIAL_OUTPUT_CAP as u64
-    };
-    let _mem = match ledger.try_reserve_mem((trial_cap as usize).min(2 * 1024 * 1024)) {
+    let trial_cap = max_output_bytes.min(TRIAL_OUTPUT_CAP as u64);
+    let mem_need = (trial_cap as usize).min(TRIAL_OUTPUT_CAP);
+    let _mem = match ledger.try_reserve_mem(mem_need) {
         Ok(m) => m,
         Err(EntroxError::Timeout) => return ExpansionOutcome::Timeout,
+        Err(EntroxError::Guardrail(Guardrail::MemoryBudget)) => {
+            if retry_mem_parallel && mem_need <= ledger.max_memory_bytes() {
+                return ExpansionOutcome::MemContention;
+            }
+            return ExpansionOutcome::Guardrail(Guardrail::MemoryBudget);
+        }
         Err(EntroxError::Guardrail(g)) => return ExpansionOutcome::Guardrail(g),
         Err(_) => return ExpansionOutcome::Skip,
     };
@@ -931,24 +1110,26 @@ fn expand_deterministic(
     let mut out = TrialBuffer::new(trial_cap as usize);
     let run_res = exec.run(prefix_slice, &mut out, trial_cap);
 
-    let (decoded, _partial) = match run_res {
+    let (decoded, partial) = match run_res {
         Ok(()) => (out.buf, false),
         Err(err) => {
             if let Some(g) = err.get_ref().and_then(|c| c.downcast_ref::<Guardrail>()) {
-                if !parent.complete_sample
-                    && matches!(op, Operation::Gzip | Operation::Zlib | Operation::Deflate)
+                let is_compression =
+                    matches!(op, Operation::Gzip | Operation::Zlib | Operation::Deflate);
+                let hit_only_trial_cap =
+                    matches!(g, Guardrail::ExpansionBudget | Guardrail::Decompression)
+                        && trial_cap < max_output_bytes;
+                if is_compression
+                    && (!parent.complete_sample || hit_only_trial_cap)
+                    && out.buf.len() >= 1024
                 {
-                    // Valid prefix sample inflated beyond cap; mark for replay verification so zip bombs hit exit 6.
-                    if out.buf.len() >= 1024 {
-                        (out.buf, true)
-                    } else {
-                        return ExpansionOutcome::Guardrail(*g);
-                    }
+                    // Inflated beyond trial buffer; mark partial so full replay verifies exact expansion limit.
+                    (out.buf, true)
                 } else {
                     return ExpansionOutcome::Guardrail(*g);
                 }
             } else if !parent.complete_sample
-                && matches!(op, Operation::Gzip | Operation::Zlib)
+                && matches!(op, Operation::Gzip | Operation::Zlib | Operation::Deflate)
                 && out.buf.len() >= 64
             {
                 (out.buf, true)
@@ -978,9 +1159,20 @@ fn expand_deterministic(
         return ExpansionOutcome::Skip;
     }
 
+    let truncated_len = decoded.len() > PREFIX_SAMPLE_BYTES;
+    let was_truncated = partial || truncated_len;
     let mut next_sample = decoded;
-    next_sample.truncate(PREFIX_SAMPLE_BYTES);
-    let term = score_terminal(&next_sample, None, parent.complete_sample, &opts.config);
+    if next_sample.len() > PREFIX_SAMPLE_BYTES {
+        let cut = match std::str::from_utf8(&next_sample[..PREFIX_SAMPLE_BYTES]) {
+            Ok(_) => PREFIX_SAMPLE_BYTES,
+            Err(err) if err.error_len().is_none() => err.valid_up_to(),
+            Err(_) => PREFIX_SAMPLE_BYTES,
+        };
+        next_sample.truncate(cut);
+        next_sample.shrink_to_fit();
+    }
+    let child_complete = parent.complete_sample && !was_truncated;
+    let term = score_terminal(&next_sample, None, child_complete, &opts.config);
 
     let is_weak = op.spec().weak_layer;
     let layer_conf = if is_weak {
@@ -1019,7 +1211,7 @@ fn expand_deterministic(
         chain_score,
         weak_count: parent.weak_count + usize::from(is_weak),
         ancestor_hashes,
-        complete_sample: parent.complete_sample,
+        complete_sample: child_complete,
         is_root_bytes: false,
         had_expansion_guardrail: parent.had_expansion_guardrail,
     }])
@@ -1030,13 +1222,13 @@ fn expand_caesar(
     ledger: &BudgetLedger,
     opts: &SolverOptions,
 ) -> ExpansionOutcome {
-    if ledger.check_cancelled().is_err() {
-        return ExpansionOutcome::Timeout;
+    if let Err(err) = ledger.check_cancelled() {
+        return cancel_outcome(err);
     }
     let slice = &parent.sample;
-    let probe = &slice[..slice.len().min(4096)];
+    let probe = &slice[..slice.len().min(16_384)];
 
-    // Pre-rank the 25 shifts by English unigram chi-squared on a bounded 4 KiB prefix.
+    // Pre-rank the 25 shifts by English unigram chi-squared on up to 16 KiB.
     let mut ranked_shifts: Vec<(u8, f64)> = (1..=25u8)
         .map(|shift| {
             let mut probe_shifted = Vec::with_capacity(probe.len());
@@ -1060,8 +1252,8 @@ fn expand_caesar(
 
     let mut best_candidates: Vec<(u8, f64, Vec<u8>, TerminalScore)> = Vec::new();
     for (shift, _) in ranked_shifts.into_iter().take(5) {
-        if let Err(EntroxError::Timeout) = ledger.check_cancelled() {
-            return ExpansionOutcome::Timeout;
+        if let Err(err) = ledger.check_cancelled() {
+            return cancel_outcome(err);
         }
         let mut decoded = Vec::with_capacity(slice.len());
         for &b in slice {
@@ -1142,8 +1334,8 @@ fn expand_xor(
     ledger: &BudgetLedger,
     opts: &SolverOptions,
 ) -> ExpansionOutcome {
-    if ledger.check_cancelled().is_err() {
-        return ExpansionOutcome::Timeout;
+    if let Err(err) = ledger.check_cancelled() {
+        return cancel_outcome(err);
     }
     let slice = &parent.sample;
     let probe = &slice[..slice.len().min(4096)];
@@ -1204,8 +1396,8 @@ fn expand_xor(
     promising_keys.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mut out_nodes = Vec::new();
     for (key, _) in promising_keys.into_iter().take(8) {
-        if let Err(EntroxError::Timeout) = ledger.check_cancelled() {
-            return ExpansionOutcome::Timeout;
+        if let Err(err) = ledger.check_cancelled() {
+            return cancel_outcome(err);
         }
         let decoded: Vec<u8> = slice.iter().map(|&b| b ^ key).collect();
         let mut term = score_terminal(&decoded, None, parent.complete_sample, &opts.config);
@@ -1216,8 +1408,13 @@ fn expand_xor(
             &opts.config,
         );
         // §7.4 holdout guard for single-byte XOR key search.
+        let keeps_structure = term.format.magic.is_some()
+            || term.format.structured.is_some()
+            || term.format.encrypted.is_some()
+            || term.format.unsupported_container.is_some()
+            || term.stats.looks_encoded_blob;
         if let Some(holdout) = holdout_text_quality(&decoded, &opts.config) {
-            if holdout < 0.40 && term.format.magic.is_none() && term.format.structured.is_none() {
+            if holdout < 0.40 && !keeps_structure {
                 continue;
             }
         }
@@ -1347,6 +1544,49 @@ fn trial_slice(sample: &[u8], op: Operation, complete: bool) -> &[u8] {
             let align = sample.len() - (sample.len() % 4);
             &sample[..align]
         }
+        Operation::Ascii85 => {
+            let mut tuple_len = 0usize;
+            let mut safe_end = 0usize;
+            for (idx, &b) in sample.iter().enumerate() {
+                if b == b'z' {
+                    if tuple_len != 0 {
+                        return &[];
+                    }
+                    safe_end = idx + 1;
+                } else {
+                    tuple_len += 1;
+                    if tuple_len == 5 {
+                        tuple_len = 0;
+                        safe_end = idx + 1;
+                    }
+                }
+            }
+            &sample[..safe_end]
+        }
+        Operation::Url => {
+            if sample.ends_with(b"%") {
+                &sample[..sample.len() - 1]
+            } else if sample.len() >= 2 && sample[sample.len() - 2] == b'%' {
+                &sample[..sample.len() - 2]
+            } else {
+                sample
+            }
+        }
+        Operation::Html => {
+            if let Some(amp) = sample.iter().rposition(|&b| b == b'&') {
+                if !sample[amp..].contains(&b';') {
+                    return &sample[..amp];
+                }
+            }
+            sample
+        }
+        Operation::Decimal | Operation::Morse => {
+            if let Some(space) = sample.iter().rposition(|&b| b == b' ') {
+                &sample[..space]
+            } else {
+                &[]
+            }
+        }
         _ => sample,
     }
 }
@@ -1401,15 +1641,17 @@ fn build_result_entry(
     replay: &ReplayOutcome,
     verified: bool,
 ) -> AutoResultEntry {
-    let preview_format = detect_format(&replay.preview_bytes, None, replay.output_bytes <= 4096);
+    let preview_format = detect_format(
+        &replay.format_head_bytes,
+        replay.tail_bytes.as_deref(),
+        replay.output_bytes <= PREFIX_SAMPLE_BYTES as u64,
+    );
     let output_kind = if preview_format.magic.is_some()
         || preview_format.encrypted.is_some()
         || preview_format.unsupported_container.is_some()
     {
         OutputKind::Binary
-    } else if std::str::from_utf8(&replay.preview_bytes).is_ok()
-        && node.terminal.stats.control_ratio <= 0.02
-    {
+    } else if replay.utf8_valid && node.terminal.stats.control_ratio <= 0.02 {
         OutputKind::Text
     } else {
         OutputKind::Binary
@@ -1474,17 +1716,14 @@ fn build_result_entry(
         verified,
         encrypted: preview_format.encrypted,
         unsupported: preview_format.unsupported_container,
+        terminal_safe: replay.terminal_safe,
     }
 }
 
 fn sanitize_preview(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for ch in text.chars().take(max_chars) {
-        if matches!(
-            ch,
-            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}'
-        ) || (ch.is_control() && ch != ' ')
-        {
+        if is_unsafe_terminal_char(ch) {
             use std::fmt::Write as _;
             let _ = write!(out, "\\u{{{:04X}}}", u32::from(ch));
         } else {

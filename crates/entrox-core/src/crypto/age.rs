@@ -1,5 +1,5 @@
 use std::io::{self, ErrorKind, Read, Write};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::Engine as _;
@@ -132,27 +132,22 @@ pub fn parse_identities_reader(mut input: impl Read) -> Result<Vec<AgeIdentity>,
 
 pub fn calibrated_scrypt_log_n() -> u8 {
     let mut log_n = 10u8;
-    let measure = |cost: u8| -> Option<Duration> {
-        let start = SystemTime::now();
+    let measure = |cost: u8| -> Duration {
+        let start = Instant::now();
         let _ = age_scrypt(b"calib", cost, b"calib");
-        SystemTime::now().duration_since(start).ok()
+        start.elapsed()
     };
     let mut duration = measure(log_n);
-    while matches!(duration, Some(d) if d.is_zero()) && log_n < 16 {
+    while duration.is_zero() && log_n < 16 {
         log_n += 1;
         duration = measure(log_n);
     }
-    match duration {
-        Some(mut d) => {
-            let target = Duration::from_secs(1);
-            while d < target && log_n < 18 {
-                log_n += 1;
-                d *= 2;
-            }
-            log_n
-        }
-        None => 18,
+    let target = Duration::from_secs(1);
+    while duration < target && log_n < 18 {
+        log_n += 1;
+        duration *= 2;
     }
+    log_n
 }
 
 pub enum AgeEncryptCredential {
@@ -163,9 +158,44 @@ pub enum AgeEncryptCredential {
     },
 }
 
+pub fn validate_scrypt_limits(
+    log_n: u8,
+    max_memory_bytes: u64,
+    allow_expensive_kdf: bool,
+) -> Result<(), EntroxError> {
+    let req_bytes =
+        scrypt_memory_bytes(log_n).ok_or(EntroxError::Guardrail(Guardrail::KdfLimit))?;
+    if req_bytes > max_memory_bytes {
+        return Err(EntroxError::Guardrail(Guardrail::KdfLimit));
+    }
+    let max_work_log_n = if allow_expensive_kdf { 22 } else { 20 };
+    if log_n > max_work_log_n {
+        return Err(EntroxError::Guardrail(Guardrail::KdfLimit));
+    }
+    Ok(())
+}
+
 pub fn encrypt_stream(
     credential: &AgeEncryptCredential,
     armor: bool,
+    input: impl Read,
+    output: impl Write,
+) -> Result<(), EntroxError> {
+    encrypt_stream_with_limits(
+        credential,
+        armor,
+        super::DEFAULT_MAX_MEMORY_BYTES,
+        false,
+        input,
+        output,
+    )
+}
+
+pub fn encrypt_stream_with_limits(
+    credential: &AgeEncryptCredential,
+    armor: bool,
+    max_memory_bytes: u64,
+    allow_expensive_kdf: bool,
     mut input: impl Read,
     output: impl Write,
 ) -> Result<(), EntroxError> {
@@ -190,6 +220,7 @@ pub fn encrypt_stream(
                     "scrypt work factor log2(N) must be between 1 and 22",
                 ));
             }
+            validate_scrypt_limits(cost, max_memory_bytes, allow_expensive_kdf)?;
             stanzas.push(wrap_scrypt(passphrase.expose(), &file_key, cost)?);
         }
     }
@@ -802,15 +833,7 @@ fn unwrap_scrypt_stanza(
     let (salt, log_n) =
         parse_scrypt_stanza(stanza).map_err(|_| EntroxError::AuthenticationFailed)?;
 
-    let req_bytes =
-        scrypt_memory_bytes(log_n).ok_or(EntroxError::Guardrail(Guardrail::KdfLimit))?;
-    if req_bytes > max_memory_bytes {
-        return Err(EntroxError::Guardrail(Guardrail::KdfLimit));
-    }
-    let max_work_log_n = if allow_expensive_kdf { 22 } else { 20 };
-    if log_n > max_work_log_n {
-        return Err(EntroxError::Guardrail(Guardrail::KdfLimit));
-    }
+    validate_scrypt_limits(log_n, max_memory_bytes, allow_expensive_kdf)?;
 
     let mut labeled_salt = [0u8; SCRYPT_SALT_LABEL.len() + 16];
     labeled_salt[..SCRYPT_SALT_LABEL.len()].copy_from_slice(SCRYPT_SALT_LABEL);

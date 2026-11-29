@@ -1,81 +1,24 @@
-use std::fs::{self, File, Metadata};
+use std::fs::{File, Metadata};
 use std::io::{self, ErrorKind};
+#[cfg(windows)]
+use std::path::Component;
 use std::path::Path;
 
-use same_file::Handle;
-use tempfile::NamedTempFile;
+use crate::anchored_fs::{self, PublishPolicy};
 
+/// Stage and atomically publish a general CLI output file via verified directory handles.
 pub fn publish(
     path: &Path,
     input: Option<&File>,
     force: bool,
     write_output: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
-    require_file_spelling(path)?;
-    let destination = std::path::absolute(path)?;
-    let parent = destination.parent().ok_or_else(invalid_destination)?;
-    for ancestor in parent.ancestors() {
-        let metadata = fs::symlink_metadata(ancestor)?;
-        if !metadata.is_dir() || is_link(&metadata) {
-            return Err(invalid_destination());
-        }
-    }
-    #[cfg(windows)]
-    let (parent_pin, parent_handle) = open_windows_dir_pin(parent)?;
-
-    validate_destination(&destination, input, force)?;
-
-    let mut staged = NamedTempFile::new_in(parent)?;
-    write_output(staged.as_file_mut())?;
-    staged.as_file().sync_all()?;
-
-    // Re-check destination and pinned parent right before publish to narrow the race window.
-    #[cfg(windows)]
-    {
-        if Handle::from_path(parent)? != parent_handle {
-            return Err(invalid_destination());
-        }
-        drop(parent_pin);
-    }
-    validate_destination(&destination, input, force)?;
-
-    if force {
-        staged.persist(&destination)?;
-    } else {
-        staged.persist_noclobber(&destination)?;
-    }
-    Ok(())
+    anchored_fs::publish(path, PublishPolicy::Atomic { input, force }, write_output)
 }
 
-fn validate_destination(destination: &Path, input: Option<&File>, force: bool) -> io::Result<()> {
-    match fs::symlink_metadata(destination) {
-        Ok(metadata) if !metadata.is_file() || is_link(&metadata) => Err(invalid_destination()),
-        Ok(_) if !force => Err(io::Error::from(ErrorKind::AlreadyExists)),
-        Ok(_) => ensure_distinct_input(destination, input),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(windows)]
-fn open_windows_dir_pin(parent: &Path) -> io::Result<(File, Handle)> {
-    use std::fs::OpenOptions;
-    use std::os::windows::fs::OpenOptionsExt;
-
-    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-
-    let dir = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(parent)?;
-    let meta = dir.metadata()?;
-    if !meta.is_dir() || is_link(&meta) {
-        return Err(invalid_destination());
-    }
-    let handle = Handle::from_file(dir.try_clone()?)?;
-    Ok((dir, handle))
+/// Fail-fast check for general outputs before expensive input reading or KDF work.
+pub(super) fn preflight_output(path: &Path, input: Option<&File>, force: bool) -> io::Result<()> {
+    anchored_fs::preflight(path, PublishPolicy::Atomic { input, force })
 }
 
 pub(super) fn require_file_spelling(path: &Path) -> io::Result<()> {
@@ -89,17 +32,41 @@ pub(super) fn require_file_spelling(path: &Path) -> io::Result<()> {
     if matches!(leaf, b"" | b"." | b"..") || path.file_name().is_none() {
         return Err(invalid_destination());
     }
-    // Win32 can resolve trailing suffixes, ADS streams, or DOS device names specially.
     #[cfg(windows)]
-    {
-        if leaf.ends_with(b".") || leaf.ends_with(b" ") {
-            return Err(invalid_destination());
-        }
-        if let Some(name) = path.file_name() {
-            let bytes = name.as_encoded_bytes();
-            if bytes.contains(&b':') || is_windows_device_name(bytes) {
-                return Err(invalid_destination());
+    validate_windows_path_components(path)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn is_supported_windows_prefix(kind: std::path::Prefix<'_>) -> bool {
+    use std::path::Prefix;
+
+    matches!(
+        kind,
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _)
+    )
+}
+
+#[cfg(windows)]
+pub(super) fn validate_windows_path_components(path: &Path) -> io::Result<()> {
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                if !is_supported_windows_prefix(prefix.kind()) {
+                    return Err(invalid_destination());
+                }
             }
+            Component::Normal(name) => {
+                let bytes = name.as_encoded_bytes();
+                if bytes.ends_with(b".")
+                    || bytes.ends_with(b" ")
+                    || bytes.contains(&b':')
+                    || is_windows_device_name(bytes)
+                {
+                    return Err(invalid_destination());
+                }
+            }
+            Component::RootDir | Component::CurDir | Component::ParentDir => {}
         }
     }
     Ok(())
@@ -116,19 +83,11 @@ fn is_windows_device_name(name: &[u8]) -> bool {
         || stem.eq_ignore_ascii_case(b"PRN")
         || stem.eq_ignore_ascii_case(b"AUX")
         || stem.eq_ignore_ascii_case(b"NUL")
+        || stem.eq_ignore_ascii_case(b"CONIN$")
+        || stem.eq_ignore_ascii_case(b"CONOUT$")
         || (stem.len() == 4
             && (stem[..3].eq_ignore_ascii_case(b"COM") || stem[..3].eq_ignore_ascii_case(b"LPT"))
             && (b'1'..=b'9').contains(&stem[3]))
-}
-
-fn ensure_distinct_input(destination: &Path, input: Option<&File>) -> io::Result<()> {
-    if let Some(input) = input {
-        let output = Handle::from_path(destination)?;
-        if output == Handle::from_file(input.try_clone()?)? {
-            return Err(invalid_destination());
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn invalid_destination() -> io::Error {
@@ -170,7 +129,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn rejects_win32_suffix_aliases() {
+    fn rejects_win32_suffix_aliases_and_device_names() {
         for path in [
             r"folder\",
             r"folder\.",
@@ -182,6 +141,10 @@ mod tests {
             "NUL",
             "nul.txt",
             "con .log",
+            "CONIN$",
+            "conout$.txt",
+            r"CON\out.txt",
+            r"\\.\NUL",
             "COM1",
             "lpt9.bin",
             r"folder\PRN",
@@ -198,5 +161,34 @@ mod tests {
                 "rejected {path}"
             );
         }
+    }
+
+    #[test]
+    fn publish_anchored_blocks_dotdot_through_linked_parent() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let physical = dir.path().join("physical");
+        let linked = dir.path().join("linked");
+        std::fs::create_dir(&physical).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&physical, &linked).unwrap();
+        #[cfg(windows)]
+        {
+            let junction = std::process::Command::new("cmd.exe")
+                .current_dir(dir.path())
+                .args(["/d", "/v:off", "/c", "mklink", "/j", "linked", "physical"])
+                .output()
+                .unwrap();
+            assert!(junction.status.success());
+        }
+
+        let target = linked.join("..").join("escaped.txt");
+        let err = publish(&target, None, true, |f| {
+            use std::io::Write;
+            f.write_all(b"evil")
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(!dir.path().join("escaped.txt").exists());
     }
 }

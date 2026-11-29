@@ -10,6 +10,8 @@ use crate::{error::Guardrail, stream::RetryReader};
 pub const DEFAULT_MAX_EXPANDED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const BUFFER_SIZE: usize = 64 * 1024;
 const MAX_CONSECUTIVE_EMPTY_GZIP_MEMBERS: usize = 1024;
+const MAX_TOTAL_EMPTY_GZIP_MEMBERS_BASE: usize = MAX_CONSECUTIVE_EMPTY_GZIP_MEMBERS * 2;
+const EMPTY_GZIP_MEMBER_OUTPUT_STRIDE: u64 = 64;
 
 #[derive(Clone, Copy)]
 pub enum Format {
@@ -74,6 +76,8 @@ struct MultiGzReader<R> {
     decoder: Option<GzDecoder<R>>,
     member_produced: bool,
     consecutive_empty_members: usize,
+    total_empty_members: usize,
+    total_output_bytes: u64,
 }
 
 impl<R: BufRead> MultiGzReader<R> {
@@ -82,6 +86,8 @@ impl<R: BufRead> MultiGzReader<R> {
             decoder: Some(GzDecoder::new(input)),
             member_produced: false,
             consecutive_empty_members: 0,
+            total_empty_members: 0,
+            total_output_bytes: 0,
         }
     }
 }
@@ -99,11 +105,19 @@ impl<R: BufRead> Read for MultiGzReader<R> {
             if count != 0 {
                 self.member_produced = true;
                 self.consecutive_empty_members = 0;
+                self.total_output_bytes = self.total_output_bytes.saturating_add(count as u64);
                 return Ok(count);
             }
             if !self.member_produced {
                 self.consecutive_empty_members += 1;
-                if self.consecutive_empty_members > MAX_CONSECUTIVE_EMPTY_GZIP_MEMBERS {
+                self.total_empty_members += 1;
+                let max_total = MAX_TOTAL_EMPTY_GZIP_MEMBERS_BASE.saturating_add(
+                    usize::try_from(self.total_output_bytes / EMPTY_GZIP_MEMBER_OUTPUT_STRIDE)
+                        .unwrap_or(usize::MAX),
+                );
+                if self.consecutive_empty_members > MAX_CONSECUTIVE_EMPTY_GZIP_MEMBERS
+                    || self.total_empty_members > max_total
+                {
                     self.decoder = None;
                     return Err(io::Error::new(
                         ErrorKind::FileTooLarge,
@@ -317,6 +331,17 @@ mod tests {
             decompress(Format::Gzip, too_many_empty.as_slice(), io::sink(), 1024).unwrap_err();
         assert!(matches!(
             crate::EntroxError::from(error),
+            crate::EntroxError::Guardrail(Guardrail::Decompression)
+        ));
+
+        // Alternating 1,024 empty + 1-byte blocks cannot defeat empty-member bounds indefinitely.
+        let mut alternating = ok_stream;
+        alternating.extend_from_slice(&empty_member);
+        alternating.extend_from_slice(&nonempty_member);
+        let alt_err =
+            decompress(Format::Gzip, alternating.as_slice(), io::sink(), 1024).unwrap_err();
+        assert!(matches!(
+            crate::EntroxError::from(alt_err),
             crate::EntroxError::Guardrail(Guardrail::Decompression)
         ));
     }

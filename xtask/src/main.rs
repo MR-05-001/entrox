@@ -103,7 +103,7 @@ fn run_calibrate(root: &Path, check: bool, write: bool) -> ExitCode {
 
 fn update_document(path: &Path, generated: &[u8], check: bool) -> io::Result<bool> {
     match fs::read(path) {
-        Ok(current) if current == generated => return Ok(false),
+        Ok(current) if normalize_eol(&current) == generated => return Ok(false),
         Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error),
@@ -119,6 +119,13 @@ fn update_document(path: &Path, generated: &[u8], check: bool) -> io::Result<boo
     }
     fs::write(path, generated)?;
     Ok(true)
+}
+
+fn normalize_eol(bytes: &[u8]) -> Vec<u8> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.replace("\r\n", "\n").into_bytes(),
+        Err(_) => bytes.to_vec(),
+    }
 }
 
 #[cfg(test)]

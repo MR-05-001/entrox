@@ -1,3 +1,4 @@
+mod anchored_fs;
 mod cli;
 mod command_io;
 mod file_output;
@@ -17,14 +18,14 @@ use std::time::Duration;
 use clap::{error::ErrorKind as CliErrorKind, Parser};
 use entrox_core::crypto::{
     age::{
-        encrypt_stream as age_encrypt, AgeDecryptCredential, AgeEncryptCredential, AgeIdentity,
-        AgeRecipient, ParsedAgeStream,
+        encrypt_stream_with_limits as age_encrypt_with_limits, validate_scrypt_limits,
+        AgeDecryptCredential, AgeEncryptCredential, AgeIdentity, AgeRecipient, ParsedAgeStream,
     },
     entx::{
-        encrypt_stream as entx_encrypt, generate_raw_key, EntxCipher, EntxCredential,
-        EntxEncryptOptions, EntxKdfKind, EntxKdfSpec, ParsedEntxStream, DEFAULT_ARGON2_ITERATIONS,
-        DEFAULT_ARGON2_MEM_KIB, DEFAULT_ARGON2_PARALLELISM, DEFAULT_PBKDF2_ITERATIONS,
-        DEFAULT_SCRYPT_LOG_N, DEFAULT_SCRYPT_P, DEFAULT_SCRYPT_R,
+        encrypt_stream as entx_encrypt, generate_raw_key, validate_encrypt_kdf, EntxCipher,
+        EntxCredential, EntxEncryptOptions, EntxKdfKind, EntxKdfSpec, ParsedEntxStream,
+        DEFAULT_ARGON2_ITERATIONS, DEFAULT_ARGON2_MEM_KIB, DEFAULT_ARGON2_PARALLELISM,
+        DEFAULT_PBKDF2_ITERATIONS, DEFAULT_SCRYPT_LOG_N, DEFAULT_SCRYPT_P, DEFAULT_SCRYPT_R,
     },
     parse_byte_size, Envelope,
 };
@@ -175,16 +176,43 @@ fn run_keygen(args: KeygenArgs) -> Result<(), EntroxError> {
     }
 }
 
+fn preflight_io_before_credentials(io_args: &IoArgs, raw_output: bool) -> Result<(), EntroxError> {
+    let out_is_stdio = command_io::is_stdio(&io_args.output);
+    if out_is_stdio {
+        let stdout = command_io::stdout()?;
+        if raw_output && !io_args.force && stdout.is_terminal() {
+            return Err(EntroxError::RawTerminalOutput);
+        }
+        return Ok(());
+    }
+    file_output::require_file_spelling(&io_args.output)?;
+    let input_handle = command_io::open_input(&io_args.input)?;
+    file_output::preflight_output(&io_args.output, input_handle.as_ref(), io_args.force)?;
+    Ok(())
+}
+
+fn has_key_input_args(key: &cli::KeyArgs) -> bool {
+    key.prompt_key
+        || key.key_file.is_some()
+        || key.key_stdin
+        || key.key_env.is_some()
+        || key.password.is_some()
+}
+
 fn run_encrypt(mut args: EncryptArgs) -> Result<(), EntroxError> {
     hardening::harden_process();
     let envelope = Envelope::parse(&args.envelope)?;
     let max_memory_bytes = parse_byte_size(&args.max_memory)?;
     let raw_output = !args.armor;
-
     let data_input_is_stdio = command_io::is_stdio(&args.io.input);
-    let cred = key_input::preload(&mut args.key, data_input_is_stdio)?;
+    key_input::validate_args(&args.key, data_input_is_stdio)?;
 
-    match envelope {
+    enum EncryptPlan {
+        Age(Result<Vec<AgeRecipient>, Option<u8>>),
+        Entx(EntxCipher, EntxKdfSpec),
+    }
+
+    let plan = match envelope {
         Envelope::Age => {
             if let Some(algo) = &args.algo {
                 if !matches!(algo.as_str(), "age" | "x25519" | "scrypt") {
@@ -205,8 +233,13 @@ fn run_encrypt(mut args: EncryptArgs) -> Result<(), EntroxError> {
                     "--kdf-mem and --kdf-parallel apply only to --envelope entx",
                 ));
             }
-            let age_cred = if !args.pubkey.is_empty() {
-                if !matches!(cred, key_input::PreloadedCredential::Unspecified) {
+            if !args.pubkey.is_empty() {
+                if args.algo.as_deref() == Some("scrypt") {
+                    return Err(EntroxError::Usage(
+                        "--algo scrypt conflicts with --pubkey X25519 recipients",
+                    ));
+                }
+                if has_key_input_args(&args.key) {
                     return Err(EntroxError::Usage(
                         "cannot mix --pubkey with passphrase or key credentials",
                     ));
@@ -221,8 +254,13 @@ fn run_encrypt(mut args: EncryptArgs) -> Result<(), EntroxError> {
                     .iter()
                     .map(|p| AgeRecipient::parse(p))
                     .collect::<Result<Vec<_>, _>>()?;
-                AgeEncryptCredential::Recipients(recipients)
+                EncryptPlan::Age(Ok(recipients))
             } else {
+                if args.algo.as_deref() == Some("x25519") {
+                    return Err(EntroxError::Usage(
+                        "--algo x25519 requires --pubkey recipient(s)",
+                    ));
+                }
                 let log_n = match args.kdf_iter {
                     Some(iter) => {
                         let cost = u8::try_from(iter).map_err(|_| {
@@ -233,36 +271,15 @@ fn run_encrypt(mut args: EncryptArgs) -> Result<(), EntroxError> {
                                 "scrypt log2(N) must be between 1 and 22",
                             ));
                         }
+                        validate_scrypt_limits(cost, max_memory_bytes, args.allow_expensive_kdf)?;
                         Some(cost)
                     }
                     None => None,
                 };
-                let passphrase =
-                    key_input::resolve_passphrase(cred, true, MissingBehavior::EncryptUsage)?;
-                AgeEncryptCredential::Passphrase { passphrase, log_n }
-            };
-
-            let mut core_err: Option<EntroxError> = None;
-            let io_res =
-                command_io::transform(
-                    &args.io,
-                    raw_output,
-                    None,
-                    |input, output| match age_encrypt(&age_cred, args.armor, input, output) {
-                        Ok(()) => Ok(()),
-                        Err(err) => {
-                            core_err = Some(err);
-                            Err(io::Error::other("encrypt failed"))
-                        }
-                    },
-                );
-            if let Some(err) = core_err {
-                return Err(err);
+                EncryptPlan::Age(Err(log_n))
             }
-            io_res
         }
         Envelope::Entx => {
-            tty::diagnostic("warning: ENTX is an experimental opt-in format subject to review");
             if !args.pubkey.is_empty() {
                 return Err(EntroxError::Usage(
                     "--pubkey is only supported with --envelope age",
@@ -282,6 +299,53 @@ fn run_encrypt(mut args: EncryptArgs) -> Result<(), EntroxError> {
                 args.kdf_iter,
                 args.kdf_parallel,
             )?;
+            validate_encrypt_kdf(kdf, max_memory_bytes, args.allow_expensive_kdf)?;
+            if matches!(kdf, EntxKdfSpec::RawKey) && args.key.password.is_some() {
+                return Err(EntroxError::Usage(
+                    "cannot supply raw 32-byte key via --password; use --key-file, --key-stdin, --key-env, or --prompt-key",
+                ));
+            }
+            EncryptPlan::Entx(cipher, kdf)
+        }
+    };
+
+    preflight_io_before_credentials(&args.io, raw_output)?;
+    let cred = key_input::preload(&mut args.key, data_input_is_stdio)?;
+
+    match plan {
+        EncryptPlan::Age(age_mode) => {
+            let age_cred = match age_mode {
+                Ok(recipients) => AgeEncryptCredential::Recipients(recipients),
+                Err(log_n) => {
+                    let passphrase =
+                        key_input::resolve_passphrase(cred, true, MissingBehavior::EncryptUsage)?;
+                    AgeEncryptCredential::Passphrase { passphrase, log_n }
+                }
+            };
+            let mut core_err: Option<EntroxError> = None;
+            let io_res = command_io::transform(&args.io, raw_output, None, |input, output| {
+                match age_encrypt_with_limits(
+                    &age_cred,
+                    args.armor,
+                    max_memory_bytes,
+                    args.allow_expensive_kdf,
+                    input,
+                    output,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        core_err = Some(err);
+                        Err(io::Error::other("encrypt failed"))
+                    }
+                }
+            });
+            if let Some(err) = core_err {
+                return Err(err);
+            }
+            io_res
+        }
+        EncryptPlan::Entx(cipher, kdf) => {
+            tty::diagnostic("warning: ENTX is an experimental opt-in format subject to review");
             let entx_cred = if matches!(kdf, EntxKdfSpec::RawKey) {
                 EntxCredential::RawKey(key_input::resolve_raw_key_32(
                     cred,
@@ -397,17 +461,14 @@ fn run_decrypt(mut args: DecryptArgs) -> Result<(), EntroxError> {
     let max_memory_bytes = parse_byte_size(&args.max_memory)?;
 
     let out_is_stdio = command_io::is_stdio(&args.io.output);
-    if !out_is_stdio {
-        if args.io.force {
-            return Err(EntroxError::Usage(
-                "--force is disabled for sensitive named output files",
-            ));
-        }
-        file_output::require_file_spelling(&args.io.output)?;
+    if !out_is_stdio && args.io.force {
+        return Err(EntroxError::Usage(
+            "--force is disabled for sensitive named output files",
+        ));
     }
 
     let data_input_is_stdio = command_io::is_stdio(&args.io.input);
-    let cred = key_input::preload(&mut args.key, data_input_is_stdio)?;
+    key_input::validate_args(&args.key, data_input_is_stdio)?;
 
     let stdout_guard = if out_is_stdio {
         let stdout = command_io::stdout()?;
@@ -416,8 +477,11 @@ fn run_decrypt(mut args: DecryptArgs) -> Result<(), EntroxError> {
         }
         Some(stdout)
     } else {
+        sensitive_output::preflight_sensitive_new(&args.io.output)?;
         None
     };
+
+    let cred = key_input::preload(&mut args.key, data_input_is_stdio)?;
 
     let res = command_io::read(&args.io.input, |reader| {
         let decrypt_res = match envelope {
@@ -899,9 +963,21 @@ fn run_auto(args: AutoArgs) -> Result<ExitCode, EntroxError> {
         Err(err) => return Err(err),
     };
 
-    let needs_payload = !args.dry_run && (!command_io::is_stdio(&args.io.output) || !args.json);
+    struct TempSpoolCleanup(NamedTempFile);
+    impl Drop for TempSpoolCleanup {
+        fn drop(&mut self) {
+            let _ = self.0.as_file().set_len(0);
+        }
+    }
+
+    let out_is_stdio = command_io::is_stdio(&args.io.output);
+    if !args.dry_run && !out_is_stdio {
+        file_output::preflight_output(&args.io.output, input_handle.as_ref(), args.io.force)?;
+    }
+
+    let needs_payload = !args.dry_run && (!out_is_stdio || !args.json);
     let mut staged = if needs_payload {
-        Some(NamedTempFile::new()?)
+        Some(TempSpoolCleanup(NamedTempFile::new()?))
     } else {
         None
     };
@@ -911,26 +987,26 @@ fn run_auto(args: AutoArgs) -> Result<ExitCode, EntroxError> {
         &opts,
         staged
             .as_mut()
-            .map(|tmp| tmp.as_file_mut() as &mut dyn Write),
+            .map(|tmp| tmp.0.as_file_mut() as &mut dyn Write),
     )?;
 
     if outcome.status == AnalysisStatus::Solved && !args.dry_run {
-        if command_io::is_stdio(&args.io.output) {
+        if out_is_stdio {
             if !args.json {
                 let stdout = command_io::stdout()?;
                 if outcome
                     .results
                     .first()
-                    .is_some_and(|r| r.output.kind != OutputKind::Text)
+                    .is_some_and(|r| r.output.kind != OutputKind::Text || !r.terminal_safe)
                     && !args.io.force
                     && stdout.is_terminal()
                 {
                     return Err(EntroxError::RawTerminalOutput);
                 }
                 if let Some(ref mut tmp) = staged {
-                    tmp.as_file_mut().seek(SeekFrom::Start(0))?;
+                    tmp.0.as_file_mut().seek(SeekFrom::Start(0))?;
                     let mut lock = stdout.lock();
-                    io::copy(tmp.as_file_mut(), &mut lock)?;
+                    io::copy(tmp.0.as_file_mut(), &mut lock)?;
                     lock.flush()?;
                 }
             }
@@ -941,11 +1017,11 @@ fn run_auto(args: AutoArgs) -> Result<ExitCode, EntroxError> {
                 input_handle.as_ref(),
                 args.io.force,
                 |dst| {
-                    if let Err(err) = tmp.as_file_mut().seek(SeekFrom::Start(0)) {
+                    if let Err(err) = tmp.0.as_file_mut().seek(SeekFrom::Start(0)) {
                         copy_err = Some(EntroxError::Io(err));
                         return Err(io::Error::other("seek failed"));
                     }
-                    io::copy(tmp.as_file_mut(), dst)?;
+                    io::copy(tmp.0.as_file_mut(), dst)?;
                     dst.flush()
                 },
             );
@@ -1081,7 +1157,12 @@ fn parse_timeout(raw: &str) -> Result<Option<Duration>, EntroxError> {
     if secs == 0.0 {
         Ok(None)
     } else {
-        Ok(Some(Duration::from_secs_f64(secs)))
+        let d = Duration::from_secs_f64(secs);
+        Ok(Some(if d.is_zero() {
+            Duration::from_nanos(1)
+        } else {
+            d
+        }))
     }
 }
 
@@ -1120,6 +1201,8 @@ fn emit_auto_json(outcome: &AutoOutcome) -> Result<(), EntroxError> {
         results: &'a [AutoResultEntry],
         warnings: &'a [String],
         budget: &'a BudgetSnapshot,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        guardrail: Option<Guardrail>,
     }
 
     let payload = AutoJsonPayload {
@@ -1136,6 +1219,7 @@ fn emit_auto_json(outcome: &AutoOutcome) -> Result<(), EntroxError> {
         results: &outcome.results,
         warnings: &outcome.warnings,
         budget: &outcome.budget,
+        guardrail: outcome.guardrail,
     };
 
     let stdout = command_io::stdout()?;
@@ -1212,4 +1296,18 @@ fn warn_legacy_hash() {
 fn failure(error: EntroxError) -> ExitCode {
     tty::diagnostic(&error.to_string());
     ExitCode::from(error.exit_code())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_timeout_never_rounds_tiny_positive_float_to_infinite() {
+        assert_eq!(parse_timeout("0").unwrap(), None);
+        assert_eq!(parse_timeout("0.0").unwrap(), None);
+        assert_eq!(parse_timeout("none").unwrap(), None);
+        let tiny = parse_timeout("1e-12").unwrap().expect("finite timeout");
+        assert!(!tiny.is_zero());
+    }
 }

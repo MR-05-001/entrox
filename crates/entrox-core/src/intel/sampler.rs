@@ -3,6 +3,7 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::sync::mpsc;
 
 use crate::error::{EntroxError, Guardrail};
+use crate::intel::stats::is_unsafe_terminal_char;
 use crate::intel::{BudgetLedger, ChainStep};
 use crate::stream::read_chunk;
 use crate::traits::Execution;
@@ -45,6 +46,10 @@ pub struct ReplayOutcome {
     pub output_bytes: u64,
     pub output_blake3: String,
     pub preview_bytes: Vec<u8>,
+    pub format_head_bytes: Vec<u8>,
+    pub tail_bytes: Option<Vec<u8>>,
+    pub utf8_valid: bool,
+    pub terminal_safe: bool,
 }
 
 impl SampledInput {
@@ -186,12 +191,13 @@ impl SampledInput {
             });
         }
 
-        let mut spool = tempfile::tempfile()?;
-        spool.write_all(&prefix)?;
-        let total_after_prefix = (prefix.len() as u64) + (extra as u64);
+        let total_after_prefix = (prefix.len() as u64).saturating_add(extra as u64);
         if total_after_prefix > cap {
             return Err(EntroxError::Guardrail(Guardrail::SourceInput));
         }
+
+        let mut spool = tempfile::tempfile()?;
+        spool.write_all(&prefix)?;
         spool.write_all(&chunk[..extra])?;
         hasher.update(&chunk[..extra]);
 
@@ -200,6 +206,7 @@ impl SampledInput {
         if middle_buf.len() > WINDOW_SAMPLE_BYTES {
             middle_buf.truncate(WINDOW_SAMPLE_BYTES);
         }
+        let mut next_mid_capture: u64 = (PREFIX_SAMPLE_BYTES as u64) * 2;
         let mut tail_ring = RingWindow::new(WINDOW_SAMPLE_BYTES);
         tail_ring.push_slice(&chunk[..extra]);
 
@@ -215,16 +222,14 @@ impl SampledInput {
             }
             spool.write_all(&chunk[..n])?;
             hasher.update(&chunk[..n]);
-            // Keep middle centered around half of observed length using two snapshots.
             if middle_buf.len() < WINDOW_SAMPLE_BYTES {
                 let space = WINDOW_SAMPLE_BYTES - middle_buf.len();
                 middle_buf.extend_from_slice(&chunk[..n.min(space)]);
-            } else if total_bytes >= PREFIX_SAMPLE_BYTES as u64 * 2
-                && (total_bytes / 1024).is_multiple_of(16)
-            {
+            } else if next_total >= next_mid_capture {
                 let copy_len = n.min(WINDOW_SAMPLE_BYTES);
                 middle_buf.clear();
                 middle_buf.extend_from_slice(&chunk[..copy_len]);
+                next_mid_capture = next_mid_capture.saturating_mul(2);
             }
             tail_ring.push_slice(&chunk[..n]);
             total_bytes = next_total;
@@ -270,8 +275,15 @@ impl SampledInput {
                 }
                 file.seek(SeekFrom::Start(0))?;
                 let checked =
-                    CheckedReplayReader::new(&*file, expected_bytes, expected_hash, ledger);
-                execute_pipeline(checked, chain, max_output_bytes, ledger, output)
+                    CheckedReplayReader::new(&*file, expected_bytes, expected_hash.clone(), ledger);
+                let res = execute_pipeline(checked, chain, max_output_bytes, ledger, output);
+                if let Err(err) = res {
+                    if !matches!(err, EntroxError::Timeout | EntroxError::Guardrail(_)) {
+                        verify_regular_file_unchanged(file, *expected_len, &expected_hash)?;
+                    }
+                    return Err(err);
+                }
+                res
             }
             SampleSource::SpoolFile(file) => {
                 file.seek(SeekFrom::Start(0))?;
@@ -402,6 +414,55 @@ impl RingWindow {
     }
 }
 
+fn verify_regular_file_unchanged(
+    file: &mut File,
+    expected_len: u64,
+    expected_hash: &str,
+) -> Result<(), EntroxError> {
+    let current_len = file.metadata()?.len();
+    if current_len != expected_len {
+        return Err(EntroxError::Io(io::Error::new(
+            ErrorKind::InvalidData,
+            "input file changed during analysis",
+        )));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = read_chunk(file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > expected_len {
+            return Err(EntroxError::Io(io::Error::new(
+                ErrorKind::InvalidData,
+                "input changed between sampling and full replay",
+            )));
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = hasher.finalize().to_hex().to_string();
+    if total != expected_len || actual != expected_hash {
+        return Err(EntroxError::Io(io::Error::new(
+            ErrorKind::InvalidData,
+            "input changed between sampling and full replay",
+        )));
+    }
+    Ok(())
+}
+
+fn ledger_err_to_io_err(err: EntroxError) -> io::Error {
+    match err {
+        EntroxError::Guardrail(g) => io::Error::new(ErrorKind::FileTooLarge, g),
+        EntroxError::Timeout => io::Error::new(ErrorKind::TimedOut, "timeout"),
+        EntroxError::Io(e) => e,
+        other => io::Error::other(other),
+    }
+}
+
 struct CheckedReplayReader<'a, R> {
     inner: R,
     hasher: blake3::Hasher,
@@ -424,20 +485,13 @@ impl<'a, R: Read> CheckedReplayReader<'a, R> {
             verified_eof: false,
         }
     }
-
-    fn to_io_err(err: EntroxError) -> io::Error {
-        match err {
-            EntroxError::Guardrail(g) => io::Error::new(ErrorKind::FileTooLarge, g),
-            EntroxError::Timeout => io::Error::new(ErrorKind::TimedOut, "timeout"),
-            EntroxError::Io(e) => e,
-            other => io::Error::other(other),
-        }
-    }
 }
 
 impl<R: Read> Read for CheckedReplayReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.ledger.check_cancelled().map_err(Self::to_io_err)?;
+        self.ledger
+            .check_cancelled()
+            .map_err(ledger_err_to_io_err)?;
         if buf.is_empty() {
             return Ok(0);
         }
@@ -455,34 +509,162 @@ impl<R: Read> Read for CheckedReplayReader<'_, R> {
             }
             return Ok(0);
         }
+        let next = self.bytes_read.saturating_add(n as u64);
+        if next > self.expected_bytes {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "input changed between sampling and full replay",
+            ));
+        }
         self.hasher.update(&buf[..n]);
-        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        self.bytes_read = next;
         Ok(n)
     }
 }
 
-struct MetricsCappedWriter<W> {
+struct StreamingUtf8Check {
+    pending: [u8; 4],
+    pending_len: usize,
+    utf8_valid: bool,
+    terminal_safe: bool,
+}
+
+impl StreamingUtf8Check {
+    fn new() -> Self {
+        Self {
+            pending: [0u8; 4],
+            pending_len: 0,
+            utf8_valid: true,
+            terminal_safe: true,
+        }
+    }
+
+    fn inspect_text(&mut self, text: &str) {
+        if self.terminal_safe && text.chars().any(is_unsafe_terminal_char) {
+            self.terminal_safe = false;
+        }
+    }
+
+    fn push(&mut self, mut chunk: &[u8]) {
+        if !self.utf8_valid || chunk.is_empty() {
+            return;
+        }
+        while self.pending_len > 0 && !chunk.is_empty() {
+            self.pending[self.pending_len] = chunk[0];
+            self.pending_len += 1;
+            chunk = &chunk[1..];
+            match std::str::from_utf8(&self.pending[..self.pending_len]) {
+                Ok(text) => {
+                    let unsafe_char =
+                        self.terminal_safe && text.chars().any(is_unsafe_terminal_char);
+                    if unsafe_char {
+                        self.terminal_safe = false;
+                    }
+                    self.pending_len = 0;
+                    break;
+                }
+                Err(err) if err.error_len().is_some() => {
+                    self.utf8_valid = false;
+                    self.terminal_safe = false;
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
+        if chunk.is_empty() {
+            return;
+        }
+        match std::str::from_utf8(chunk) {
+            Ok(text) => self.inspect_text(text),
+            Err(err) => {
+                if err.valid_up_to() > 0 {
+                    let valid =
+                        std::str::from_utf8(&chunk[..err.valid_up_to()]).expect("valid prefix");
+                    self.inspect_text(valid);
+                }
+                if err.error_len().is_some() {
+                    self.utf8_valid = false;
+                    self.terminal_safe = false;
+                } else {
+                    let rest = &chunk[err.valid_up_to()..];
+                    self.pending[..rest.len()].copy_from_slice(rest);
+                    self.pending_len = rest.len();
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> (bool, bool) {
+        if !self.utf8_valid || self.pending_len != 0 {
+            (false, false)
+        } else {
+            (true, self.terminal_safe)
+        }
+    }
+}
+
+struct MetricsCappedWriter<'a, W> {
     inner: W,
     written: u64,
     limit: u64,
     hasher: blake3::Hasher,
-    preview: Vec<u8>,
+    head: Vec<u8>,
+    tail: RingWindow,
+    utf8_check: StreamingUtf8Check,
+    ledger: &'a BudgetLedger,
 }
 
-impl<W: Write> MetricsCappedWriter<W> {
-    fn new(inner: W, limit: u64) -> Self {
+impl<'a, W: Write> MetricsCappedWriter<'a, W> {
+    fn new(inner: W, limit: u64, ledger: &'a BudgetLedger) -> Self {
         Self {
             inner,
             written: 0,
             limit,
             hasher: blake3::Hasher::new(),
-            preview: Vec::with_capacity(4096),
+            head: Vec::with_capacity(4096),
+            tail: RingWindow::new(WINDOW_SAMPLE_BYTES),
+            utf8_check: StreamingUtf8Check::new(),
+            ledger,
+        }
+    }
+
+    fn into_outcome(self) -> ReplayOutcome {
+        let (utf8_valid, terminal_safe) = self.utf8_check.finish();
+        let preview_len = self.head.len().min(4096);
+        let mut preview_end = preview_len;
+        if utf8_valid && self.head.len() > preview_len {
+            // Trim trailing incomplete multi-byte codepoint so preview remains valid UTF-8.
+            while preview_end > 0 && (self.head[preview_end] & 0b1100_0000) == 0b1000_0000 {
+                preview_end -= 1;
+            }
+            if preview_end < preview_len && std::str::from_utf8(&self.head[..preview_end]).is_err()
+            {
+                preview_end = preview_len;
+            }
+        }
+        let preview_bytes = self.head[..preview_end].to_vec();
+        let tail_bytes = if self.written > PREFIX_SAMPLE_BYTES as u64 {
+            Some(self.tail.into_vec())
+        } else {
+            None
+        };
+        ReplayOutcome {
+            output_bytes: self.written,
+            output_blake3: self.hasher.finalize().to_hex().to_string(),
+            preview_bytes,
+            format_head_bytes: self.head,
+            tail_bytes,
+            utf8_valid,
+            terminal_safe,
         }
     }
 }
 
-impl<W: Write> Write for MetricsCappedWriter<W> {
+impl<W: Write> Write for MetricsCappedWriter<'_, W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.ledger
+            .check_cancelled()
+            .map_err(ledger_err_to_io_err)?;
         let next = self
             .written
             .checked_add(buf.len() as u64)
@@ -496,10 +678,12 @@ impl<W: Write> Write for MetricsCappedWriter<W> {
         self.inner.write_all(buf)?;
         self.written = next;
         self.hasher.update(buf);
-        if self.preview.len() < 4096 {
-            let take = (4096 - self.preview.len()).min(buf.len());
-            self.preview.extend_from_slice(&buf[..take]);
+        self.utf8_check.push(buf);
+        if self.head.len() < PREFIX_SAMPLE_BYTES {
+            let take = (PREFIX_SAMPLE_BYTES - self.head.len()).min(buf.len());
+            self.head.extend_from_slice(&buf[..take]);
         }
+        self.tail.push_slice(buf);
         Ok(buf.len())
     }
 
@@ -563,6 +747,9 @@ impl Read for ChannelReader<'_> {
                     return Ok(0);
                 }
                 Err(_) => {
+                    self.ledger
+                        .check_cancelled()
+                        .map_err(ledger_err_to_io_err)?;
                     return Err(io::Error::new(
                         ErrorKind::InvalidData,
                         "upstream pipeline stage failed",
@@ -637,14 +824,10 @@ fn execute_pipeline<R: Read + Send>(
 ) -> Result<ReplayOutcome, EntroxError> {
     if chain.is_empty() {
         let mut input = input;
-        let mut sink = MetricsCappedWriter::new(output, max_output_bytes);
+        let mut sink = MetricsCappedWriter::new(output, max_output_bytes, ledger);
         io::copy(&mut input, &mut sink).map_err(map_replay_err)?;
         sink.flush()?;
-        return Ok(ReplayOutcome {
-            output_bytes: sink.written,
-            output_blake3: sink.hasher.finalize().to_hex().to_string(),
-            preview_bytes: sink.preview,
-        });
+        return Ok(sink.into_outcome());
     }
 
     let executions: Vec<Execution> = chain
@@ -656,21 +839,17 @@ fn execute_pipeline<R: Read + Send>(
         .collect::<Result<_, _>>()?;
 
     if executions.len() == 1 {
-        let mut sink = MetricsCappedWriter::new(output, max_output_bytes);
+        let mut sink = MetricsCappedWriter::new(output, max_output_bytes, ledger);
         executions[0]
             .run(input, &mut sink, max_output_bytes)
             .map_err(map_replay_err)?;
         sink.flush()?;
-        return Ok(ReplayOutcome {
-            output_bytes: sink.written,
-            output_blake3: sink.hasher.finalize().to_hex().to_string(),
-            preview_bytes: sink.preview,
-        });
+        return Ok(sink.into_outcome());
     }
 
     let _mem =
         ledger.try_reserve_mem((executions.len() - 1) * PIPE_QUEUE_DEPTH * PIPE_CHUNK_BYTES)?;
-    let mut sink = MetricsCappedWriter::new(output, max_output_bytes);
+    let mut sink = MetricsCappedWriter::new(output, max_output_bytes, ledger);
     let mut stage_results: Vec<io::Result<()>> = Vec::with_capacity(executions.len());
     let mut first_input = Some(input);
 
@@ -736,29 +915,31 @@ fn execute_pipeline<R: Read + Send>(
     })?;
 
     sink.flush()?;
-    Ok(ReplayOutcome {
-        output_bytes: sink.written,
-        output_blake3: sink.hasher.finalize().to_hex().to_string(),
-        preview_bytes: sink.preview,
-    })
+    Ok(sink.into_outcome())
 }
 
 fn is_higher_priority_err(candidate: &io::Error, current: Option<&io::Error>) -> bool {
     let Some(cur) = current else {
         return true;
     };
-    let cand_guard = candidate
-        .get_ref()
-        .and_then(|c| c.downcast_ref::<Guardrail>())
-        .is_some();
-    let cur_guard = cur
-        .get_ref()
-        .and_then(|c| c.downcast_ref::<Guardrail>())
-        .is_some();
-    if cand_guard != cur_guard {
-        return cand_guard;
-    }
-    cur.kind() == ErrorKind::BrokenPipe && candidate.kind() != ErrorKind::BrokenPipe
+    let rank = |err: &io::Error| -> u8 {
+        if err
+            .get_ref()
+            .and_then(|c| c.downcast_ref::<Guardrail>())
+            .is_some()
+        {
+            4
+        } else if err.kind() == ErrorKind::TimedOut {
+            3
+        } else if err.kind() == ErrorKind::BrokenPipe
+            || err.to_string() == "upstream pipeline stage failed"
+        {
+            0
+        } else {
+            2
+        }
+    };
+    rank(candidate) > rank(cur)
 }
 
 fn map_replay_err(err: io::Error) -> EntroxError {

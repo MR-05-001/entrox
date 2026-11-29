@@ -22,10 +22,7 @@ pub(super) enum PreloadedCredential {
     },
 }
 
-pub(super) fn preload(
-    args: &mut KeyArgs,
-    data_input_is_stdio: bool,
-) -> Result<PreloadedCredential, EntroxError> {
+pub(super) fn validate_args(args: &KeyArgs, data_input_is_stdio: bool) -> Result<(), EntroxError> {
     if args.key_stdin && data_input_is_stdio {
         return Err(EntroxError::Usage(
             "--key-stdin requires data input from a regular file (-i PATH)",
@@ -38,6 +35,14 @@ pub(super) fn preload(
             ));
         }
     }
+    Ok(())
+}
+
+pub(super) fn preload(
+    args: &mut KeyArgs,
+    data_input_is_stdio: bool,
+) -> Result<PreloadedCredential, EntroxError> {
+    validate_args(args, data_input_is_stdio)?;
 
     if let Some(mut password) = args.password.take() {
         tty::diagnostic(
