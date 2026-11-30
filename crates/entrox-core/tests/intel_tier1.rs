@@ -195,6 +195,33 @@ fn t16_crypto_wall_and_unsupported_containers() {
     let res_v2 = solve_auto(&mut s_v2, &SolverOptions::default(), None).unwrap();
     assert_eq!(res_v2.status, AnalysisStatus::Unsupported);
     assert_eq!(res_v2.exit_code, 4);
+
+    // Weak 2-byte infer signatures on arbitrary ASCII/Base64 bytes must not claim format magic.
+    for fake in [
+        b"BClfWLLjO3T5rFAuy24en3HuW3IgKu0+".as_slice(),
+        b"#!H6t!~?#brdGpz:Fac?Fbr8tb#B'3_Z".as_slice(),
+        b"BMarbitraryTextThatIsNotABitmapHeader".as_slice(),
+        b"MZarbitraryTextThatIsNotAPortableExecutableHeaderAtAll12345678901234".as_slice(),
+    ] {
+        assert_eq!(
+            detect_format(fake, Some(fake), true).magic,
+            None,
+            "spurious magic on {:?}",
+            String::from_utf8_lossy(fake)
+        );
+    }
+    assert_eq!(
+        detect_format(b"#!/bin/sh\necho ok\n", None, true)
+            .magic
+            .as_deref(),
+        Some("text/x-shellscript")
+    );
+    assert_eq!(
+        detect_format(b"BC\xc0\xde\x01\x00\x00\x00", None, true)
+            .magic
+            .as_deref(),
+        Some("application/x-llvm")
+    );
 }
 
 #[test]

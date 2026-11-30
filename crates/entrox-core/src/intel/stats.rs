@@ -653,14 +653,54 @@ pub fn detect_format(prefix: &[u8], tail: Option<&[u8]>, complete: bool) -> Dete
     }
 
     if let Some(kind) = infer::get(prefix) {
-        if !matches!(kind.mime_type(), "application/xml" | "text/xml") {
-            fmt.magic = Some(kind.mime_type().to_owned());
+        if valid_infer_match(kind.mime_type(), prefix) {
+            if !matches!(kind.mime_type(), "application/xml" | "text/xml") {
+                fmt.magic = Some(kind.mime_type().to_owned());
+            }
+            fmt.mime = Some(kind.mime_type());
+            return fmt;
         }
-        fmt.mime = Some(kind.mime_type());
-        return fmt;
     }
 
     fmt
+}
+
+fn valid_infer_match(mime: &str, prefix: &[u8]) -> bool {
+    match mime {
+        "application/x-llvm" => prefix.starts_with(b"BC\xc0\xde"),
+        "image/bmp" => {
+            prefix.len() >= 26
+                && prefix[6..10] == [0, 0, 0, 0]
+                && u32::from_le_bytes([prefix[10], prefix[11], prefix[12], prefix[13]]) >= 26
+        }
+        "application/vnd.microsoft.portable-executable" => {
+            if prefix.len() < 64 {
+                return false;
+            }
+            let off = u32::from_le_bytes([prefix[60], prefix[61], prefix[62], prefix[63]]) as usize;
+            prefix.get(off..off + 4) == Some(b"PE\0\0") || !prefix.is_ascii()
+        }
+        "text/x-shellscript" => {
+            let Some(after) = prefix.strip_prefix(b"#!") else {
+                return false;
+            };
+            let after_ws = after.trim_ascii_start();
+            let line_end = after_ws
+                .iter()
+                .position(|&b| b == b'\n' || b == b'\r')
+                .unwrap_or(after_ws.len());
+            let interpreter = &after_ws[..line_end];
+            interpreter.starts_with(b"/")
+                && interpreter.len() >= 3
+                && interpreter
+                    .iter()
+                    .all(|&b| matches!(b, b' '..=b'~') && !matches!(b, b'?' | b'*' | b'`' | b'$'))
+                && prefix
+                    .iter()
+                    .all(|&b| matches!(b, b'\t' | b'\n' | b'\r') || (0x20..=0x7E).contains(&b))
+        }
+        _ => true,
+    }
 }
 
 // Recognize an attribute-free XML subset for which balanced tags give structural evidence.
