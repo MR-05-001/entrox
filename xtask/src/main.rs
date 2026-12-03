@@ -37,14 +37,18 @@ fn main() -> ExitCode {
 }
 
 fn run_docs(root: &Path, check: bool) -> ExitCode {
+    let cli = root.join("crates/entrox-cli");
     for (rel_path, content) in docs::render_all() {
-        let path = root.join(&rel_path);
-        match update_document(&path, content.as_bytes(), check) {
-            Ok(true) => println!("Generated {rel_path}"),
-            Ok(false) => println!("{rel_path} is up to date"),
-            Err(error) => {
-                eprintln!("xtask: {error}");
-                return ExitCode::FAILURE;
+        // Distribute the same pages as standalone docs and inside the CLI crate.
+        for base in [root, &cli] {
+            let path = base.join(&rel_path);
+            match update_document(&path, content.as_bytes(), check) {
+                Ok(true) => println!("Generated {}", path.display()),
+                Ok(false) => println!("{} is up to date", path.display()),
+                Err(error) => {
+                    eprintln!("xtask: {error}");
+                    return ExitCode::FAILURE;
+                }
             }
         }
     }

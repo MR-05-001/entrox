@@ -1,0 +1,22 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH ENTROX-VERIFY 1  "Entrox 0.1.0" "Entrox Reference"
+.SH NAME
+entrox\-verify \- Check a digest or checksum. A mismatch exits with code 8
+.SH SYNOPSIS
+\fBentrox verify\fR [\fB\-a\fR|\fB\-\-algo\fR] [\fB\-i\fR|\fB\-\-input\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-expected\fR>
+.SH DESCRIPTION
+Check a digest or checksum. A mismatch exits with code 8
+.SH OPTIONS
+.TP
+\fB\-a\fR, \fB\-\-algo\fR \fI<ALGO>\fR [default: sha256]
+Hash or checksum algorithm; run `entrox list` for available operations
+.TP
+\fB\-\-expected\fR \fI<EXPECTED>\fR
+Expected hexadecimal digest (either case, no separators)
+.TP
+\fB\-i\fR, \fB\-\-input\fR \fI<INPUT>\fR [default: \-]
+Read a regular file, or use \*(Aq\-\*(Aq for stdin
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

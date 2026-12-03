@@ -10,7 +10,17 @@ import tempfile
 from pathlib import Path
 
 
+def check_cli_dependencies(args, env=None):
+    result = subprocess.check_output(
+        ["cargo", "tree", "--locked", "--offline", "--prefix", "none", *args],
+        env=env, text=True,
+    )
+    if any(line.split()[0] in {"axum", "tokio"} for line in result.splitlines() if line.strip()):
+        raise RuntimeError("The CLI depends on the UI HTTP stack")
+
+
 def check_archive():
+    check_cli_dependencies(["-p", "entrox"])
     meta = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1"]))
     target = Path(meta["target_directory"])
@@ -76,20 +86,19 @@ def install_cli(scratch, packaged_cli, core_patch):
     env["PATH"] = os.pathsep.join(paths)
     if shutil.which("node", path=env["PATH"]) or shutil.which("npm", path=env["PATH"]):
         raise RuntimeError("Node or npm remains on the installation PATH")
-    locked = ["--locked", "--offline", "--config", core_patch]
-    result = subprocess.check_output(
-        ["cargo", "tree", *locked, "--manifest-path", str(packaged_cli / "Cargo.toml"),
-         "--prefix", "none"], env=env, text=True,
+    check_cli_dependencies(
+        ["--config", core_patch, "--manifest-path", str(packaged_cli / "Cargo.toml")], env,
     )
-    if any(line.split()[0] in {"axum", "tokio"} for line in result.splitlines() if line.strip()):
-        raise RuntimeError("The packaged CLI depends on the UI HTTP stack")
     subprocess.run(
-        ["cargo", "install", *locked, "--path", str(packaged_cli),
+        ["cargo", "install", "--locked", "--offline", "--config", core_patch, "--path", str(packaged_cli),
          "--root", str(scratch), "--debug"],
         env=env, check=True,
     )
     binary = scratch / "bin" / ("entrox.exe" if os.name == "nt" else "entrox")
     subprocess.run([str(binary), "--version"], env=env, check=True)
+    manual = subprocess.check_output([str(binary), "manual", "algorithms", "--no-pager"], env=env)
+    if b"base64" not in manual:
+        raise RuntimeError("The installed CLI is missing the algorithms manual")
 
 
 if __name__ == "__main__":

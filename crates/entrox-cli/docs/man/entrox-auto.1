@@ -1,0 +1,82 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH ENTROX-AUTO 1  "Entrox 0.1.0" "Entrox Reference"
+.SH NAME
+entrox\-auto \- Automatically detect and peel Tier\-1/Tier\-2 encoding, compression, and classical layers
+.SH SYNOPSIS
+\fBentrox auto\fR [\fB\-\-hint\fR] [\fB\-\-max\-depth\fR] [\fB\-\-beam\-width\fR] [\fB\-\-max\-nodes\fR] [\fB\-\-min\-confidence\fR] [\fB\-\-top\fR] [\fB\-\-deep\fR] [\fB\-\-scan\fR] [\fB\-\-lang\fR] [\fB\-\-only\fR] [\fB\-\-exclude\fR] [\fB\-j\fR|\fB\-\-threads\fR] [\fB\-\-max\-memory\fR] [\fB\-\-max\-expansion\fR] [\fB\-\-max\-input\-bytes\fR] [\fB\-\-timeout\fR] [\fB\-\-json\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-v\fR|\fB\-\-verbose\fR]... [\fB\-\-dry\-run\fR] [\fB\-i\fR|\fB\-\-input\fR] [\fB\-o\fR|\fB\-\-output\fR] [\fB\-f\fR|\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR]
+.SH DESCRIPTION
+Automatically detect and peel Tier\-1/Tier\-2 encoding, compression, and classical layers
+.SH OPTIONS
+.TP
+\fB\-\-hint\fR \fI<OP>\fR
+Soft hint trying an eligible operation first at the root without changing scores
+.TP
+\fB\-\-max\-depth\fR \fI<MAX_DEPTH>\fR [default: 8]
+Maximum decoding chain depth
+.TP
+\fB\-\-beam\-width\fR \fI<BEAM_WIDTH>\fR [default: 5]
+Beam search width per depth
+.TP
+\fB\-\-max\-nodes\fR \fI<MAX_NODES>\fR [default: 500]
+Maximum node expansions evaluated before stopping
+.TP
+\fB\-\-min\-confidence\fR \fI<MIN_CONFIDENCE>\fR [default: 0.75]
+Minimum chain confidence required for a solved status
+.TP
+\fB\-\-top\fR \fI<TOP>\fR [default: 5]
+Maximum number of ranked results to include
+.TP
+\fB\-\-deep\fR
+Enable heavy Tier\-2 classical crackers (including substitution hill\-climb) across beams
+.TP
+\fB\-\-scan\fR
+Extract and peel embedded tokens. Findings without a decoded payload are reported as scan_only
+.TP
+\fB\-\-lang\fR \fI<LANGS>\fR
+Limit Latin language scoring to comma\-separated ISO codes (e.g. en,es,fr,de)
+.TP
+\fB\-\-only\fR \fI<OPS>\fR
+Restrict search to comma\-separated operation IDs or aliases
+.TP
+\fB\-\-exclude\fR \fI<OPS>\fR
+Exclude comma\-separated operation IDs or aliases from search
+.TP
+\fB\-j\fR, \fB\-\-threads\fR \fI<N>\fR
+Worker thread count (overrides ENTROX_THREADS)
+.TP
+\fB\-\-max\-memory\fR \fI<SIZE>\fR [default: 512MiB]
+Memory budget for analysis buffers and parallel workers (default: 512MiB)
+.TP
+\fB\-\-max\-expansion\fR \fI<N>\fR [default: 100]
+Maximum expansion multiple relative to input bytes (0 uses 4 GiB hard cap)
+.TP
+\fB\-\-max\-input\-bytes\fR \fI<MAX_INPUT_BYTES>\fR
+Maximum source bytes read from input
+.TP
+\fB\-\-timeout\fR \fI<DURATION>\fR
+Cooperative search timeout (e.g. 3s, 500ms, 0; overrides ENTROX_TIMEOUT)
+.TP
+\fB\-\-json\fR
+Emit structured JSON schema v1 output on stdout
+.TP
+\fB\-q\fR, \fB\-\-quiet\fR
+Suppress diagnostic summary lines on stderr, except scan\-only findings
+.TP
+\fB\-v\fR, \fB\-\-verbose\fR
+Show detailed scoring diagnostics on stderr
+.TP
+\fB\-\-dry\-run\fR
+Analyze and verify without publishing decoded output files
+.TP
+\fB\-i\fR, \fB\-\-input\fR \fI<INPUT>\fR [default: \-]
+Read a regular file, or use \*(Aq\-\*(Aq for stdin
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fI<OUTPUT>\fR [default: \-]
+Write atomically to a regular file, or stream to stdout with \*(Aq\-\*(Aq
+.TP
+\fB\-f\fR, \fB\-\-force\fR
+Allow file replacement (codecs/encrypt) or raw output to a terminal
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

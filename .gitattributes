@@ -1,4 +1,5 @@
 docs/man/* text eol=lf
+crates/entrox-cli/docs/man/* text eol=lf
 docs/calibration-baseline.json text eol=lf
 crates/entrox-ui/assets/** -text
 crates/entrox-ui/assets.sha256 -text

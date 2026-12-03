@@ -1,0 +1,19 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH ENTROX-MANUAL 1  "Entrox 0.1.0" "Entrox Reference"
+.SH NAME
+entrox\-manual \- Display built\-in manual pages in a pager without external tools
+.SH SYNOPSIS
+\fBentrox manual\fR [\fB\-\-no\-pager\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fITOPIC\fR]
+.SH DESCRIPTION
+Display built\-in manual pages in a pager without external tools
+.SH OPTIONS
+.TP
+\fB\-\-no\-pager\fR
+Print directly to stdout without launching the interactive pager
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+[\fITOPIC\fR]
+Manual topic (e.g. entrox, auto, analyze, envelope, algorithms)

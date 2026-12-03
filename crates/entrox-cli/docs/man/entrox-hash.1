@@ -1,0 +1,25 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH ENTROX-HASH 1  "Entrox 0.1.0" "Entrox Reference"
+.SH NAME
+entrox\-hash \- Compute a digest or checksum over raw input bytes
+.SH SYNOPSIS
+\fBentrox hash\fR [\fB\-a\fR|\fB\-\-algo\fR] [\fB\-i\fR|\fB\-\-input\fR] [\fB\-o\fR|\fB\-\-output\fR] [\fB\-f\fR|\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR]
+.SH DESCRIPTION
+Compute a digest or checksum over raw input bytes
+.SH OPTIONS
+.TP
+\fB\-a\fR, \fB\-\-algo\fR \fI<ALGO>\fR [default: sha256]
+Hash or checksum algorithm; run `entrox list` for available operations
+.TP
+\fB\-i\fR, \fB\-\-input\fR \fI<INPUT>\fR [default: \-]
+Read a regular file, or use \*(Aq\-\*(Aq for stdin
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fI<OUTPUT>\fR [default: \-]
+Write atomically to a regular file, or stream to stdout with \*(Aq\-\*(Aq
+.TP
+\fB\-f\fR, \fB\-\-force\fR
+Allow file replacement (codecs/encrypt) or raw output to a terminal
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
