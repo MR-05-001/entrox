@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::error::{EntroxError, Guardrail};
 use crate::registry::Operation;
@@ -65,6 +66,13 @@ pub struct ChainStep {
     pub param: Option<u8>,
     pub param_text: Option<String>,
     pub layer_confidence_bps: u32,
+}
+
+impl Drop for ChainStep {
+    fn drop(&mut self) {
+        self.param.zeroize();
+        self.param_text.zeroize();
+    }
 }
 
 impl ChainStep {
@@ -243,6 +251,7 @@ pub struct BudgetLedger {
     current_mem: Arc<AtomicUsize>,
     peak_mem: Arc<AtomicUsize>,
     max_memory_bytes: usize,
+    expansion_limit: u64,
     cancelled: Arc<AtomicBool>,
     timed_out: Arc<AtomicBool>,
     nodes: Arc<AtomicUsize>,
@@ -265,6 +274,7 @@ impl BudgetLedger {
             current_mem: Arc::new(AtomicUsize::new(0)),
             peak_mem: Arc::new(AtomicUsize::new(0)),
             max_memory_bytes,
+            expansion_limit: crate::DEFAULT_MAX_EXPANDED_BYTES,
             cancelled: Arc::new(AtomicBool::new(false)),
             timed_out: Arc::new(AtomicBool::new(false)),
             nodes: Arc::new(AtomicUsize::new(0)),
@@ -276,6 +286,12 @@ impl BudgetLedger {
 
     pub fn max_memory_bytes(&self) -> usize {
         self.max_memory_bytes
+    }
+
+    /// Bound each full replay, including intermediate stages and nested scan candidates.
+    pub fn with_expansion_limit(mut self, bytes: u64) -> Self {
+        self.expansion_limit = bytes.min(crate::DEFAULT_MAX_EXPANDED_BYTES);
+        self
     }
 
     pub(crate) fn remaining_memory(&self) -> usize {

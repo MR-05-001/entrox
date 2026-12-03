@@ -1,5 +1,7 @@
 # Build & target artifacts
 /target/
+/web/node_modules/
+/web/dist/
 
 # Local planning & work logs (never upload)
 /ENTROX_PLAN.md

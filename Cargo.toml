@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/entrox-core", "crates/entrox-cli", "xtask"]
+members = ["crates/entrox-core", "crates/entrox-cli", "crates/entrox-ui", "xtask"]
 default-members = ["crates/entrox-core", "crates/entrox-cli"]
 resolver = "2"
 

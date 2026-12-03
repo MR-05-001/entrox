@@ -43,6 +43,33 @@ jobs:
         run: cargo --offline xtask calibrate --check
       - name: Release build
         run: cargo build --release --locked --offline -p entrox
+      - name: UI archive and Node-free CLI installation (T-29)
+        run: python scripts/check_ui_package.py
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: web/.node-version
+          package-manager-cache: false
+      - name: Frontend protocol and command template tests
+        run: node --test web/commands.test.mjs web/workbench.test.mjs
+      - name: Packaged Chromium workbench and CLI parity (T-40)
+        if: runner.os == 'Linux'
+        working-directory: web
+        env:
+          ENTROX_UI_BIN: ${{ github.workspace }}/target/package/entrox-ui
+        run: |
+          npm ci --ignore-scripts
+          npx --no-install playwright-core install --with-deps chromium
+          cargo build --locked --offline -p entrox
+          node --test browser.test.mjs
+      - name: Workspace SBOM including the embedded frontend
+        if: runner.os == 'Linux'
+        run: python3 scripts/ui_sbom.py "$RUNNER_TEMP/entrox.cdx.json"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: runner.os == 'Linux'
+        with:
+          name: entrox-sbom
+          path: ${{ runner.temp }}/entrox.cdx.json
+          if-no-files-found: error
       - name: Python codec reference vectors (T-02)
         if: runner.os == 'Linux'
         run: python3 scripts/check_reference.py target/release/entrox
@@ -73,6 +100,27 @@ jobs:
       - name: Isolated Linux runtime (T-32)
         if: runner.os == 'Linux'
         run: sudo unshare --net -- runuser -u "$USER" -- python3 scripts/check_offline.py target/release/entrox
+      - name: Loopback-only UI tests (T-32)
+        if: runner.os == 'Linux'
+        run: |
+          sudo unshare --net -- sh -ec 'ip link set lo up; exec runuser -u "$1" -- env RUSTUP_TOOLCHAIN="$2" "$3" test --locked --offline -p entrox-ui' sh "$USER" "$RUSTUP_TOOLCHAIN" "$(command -v cargo)"
+
+  frontend:
+    name: Reproduce embedded assets
+    runs-on: ubuntu-24.04
+    container: node:24.14.1-bookworm@sha256:80fc934952c8f1b2b4d39907af7211f8a9fff1a4c2cf673fb49099292c251cec
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - run: npm install --global --ignore-scripts npm@11.12.1
+      - run: npm ci --ignore-scripts
+      - run: npm run check
+      - run: npm run licenses
+      - run: npm audit
 
   dependency-policy:
     name: Dependency policy

@@ -1,0 +1,23 @@
+{
+  "name": "entrox-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "npm@11.12.1",
+  "engines": {
+    "node": "24.14.1"
+  },
+  "scripts": {
+    "build": "svelte-check --tsconfig ./tsconfig.json && node bundle.mjs",
+    "check": "svelte-check --tsconfig ./tsconfig.json && node --test commands.test.mjs workbench.test.mjs && node bundle.mjs --check",
+    "licenses": "node check-licenses.mjs"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "7.3.2",
+    "playwright-core": "1.65.1",
+    "svelte": "5.59.2",
+    "svelte-check": "4.7.8",
+    "typescript": "6.0.3",
+    "vite": "8.4.0"
+  }
+}

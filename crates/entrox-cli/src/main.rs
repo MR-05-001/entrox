@@ -34,7 +34,7 @@ use entrox_core::crypto::{
 use entrox_core::error::Guardrail;
 use entrox_core::intel::langs::is_supported_lang_code;
 use entrox_core::intel::sampler::SampledInput;
-use entrox_core::intel::scanner::{scan_sampled_and_peel, ScanReport};
+use entrox_core::intel::scanner::{scan_auto_outcome, ScanReport};
 use entrox_core::intel::solver::{
     analyze_sampled_with_langs, auto_direction, solve_auto_with_ledger, validate_auto_options,
     AutoOutcome, AutoResultEntry, SolverOptions,
@@ -1107,47 +1107,9 @@ fn run_auto(args: AutoArgs) -> Result<ExitCode, EntroxError> {
         &ledger,
     )?;
 
-    let mut solver_status = None;
-    let scan_report = if args.scan
-        && !matches!(
-            outcome.status,
-            AnalysisStatus::Guardrail | AnalysisStatus::TruncatedByTimeout
-        ) {
-        let result = scan_sampled_and_peel(&mut sampled, &opts, &ledger);
-        outcome.budget = ledger.snapshot();
-        match result {
-            Ok(report) => {
-                if matches!(
-                    outcome.status,
-                    AnalysisStatus::NoSolution | AnalysisStatus::Ambiguous
-                ) && !report.findings.is_empty()
-                {
-                    solver_status = Some(outcome.status);
-                    outcome.status = AnalysisStatus::ScanOnly;
-                    outcome.exit_code = 0;
-                }
-                Some(report)
-            }
-            Err(error @ EntroxError::Timeout) => {
-                solver_status = Some(outcome.status);
-                outcome.status = AnalysisStatus::TruncatedByTimeout;
-                outcome.exit_code = error.exit_code();
-                outcome.warnings.push("scan timed out".into());
-                None
-            }
-            Err(error @ EntroxError::Guardrail(guardrail)) => {
-                solver_status = Some(outcome.status);
-                outcome.status = AnalysisStatus::Guardrail;
-                outcome.exit_code = error.exit_code();
-                outcome.warnings.push(guardrail.to_string());
-                outcome.guardrail = Some(guardrail);
-                None
-            }
-            Err(error) => return Err(error),
-        }
-    } else {
-        None
-    };
+    let original_status = outcome.status;
+    let scan_report = scan_auto_outcome(&mut sampled, &opts, &ledger, &mut outcome)?;
+    let solver_status = (outcome.status != original_status).then_some(original_status);
 
     if outcome.status == AnalysisStatus::Solved && !args.dry_run {
         if out_is_stdio {
