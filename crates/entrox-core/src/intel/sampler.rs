@@ -3,6 +3,7 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 use crate::error::{EntroxError, Guardrail};
 use crate::intel::stats::is_unsafe_terminal_char;
@@ -940,8 +941,12 @@ fn execute_pipeline<R: Read + Send>(
     let executions: Vec<Execution> = chain
         .iter()
         .map(|step| {
-            let param = step.param_arg();
-            Execution::for_name(step.operation.spec().id, step.direction, param.as_deref())
+            let param = step.param_arg().map(Zeroizing::new);
+            Execution::for_name(
+                step.operation.spec().id,
+                step.direction,
+                param.as_deref().map(String::as_str),
+            )
         })
         .collect::<Result<_, _>>()?;
 

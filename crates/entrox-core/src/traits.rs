@@ -1,4 +1,5 @@
 use std::io::{self, Read, Write};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     ascii85_codec, base32_codec, base58_codec, base64_codec, binary_codec, classical, compression,
@@ -175,9 +176,23 @@ impl ManualOperation for Operation {
 enum OperationParam {
     None,
     Byte(u8),
-    Bytes(Vec<u8>),
+    Bytes(Zeroizing<Vec<u8>>),
     Affine { a: u8, b: u8 },
     Substitution([u8; 26]),
+}
+
+impl Drop for OperationParam {
+    fn drop(&mut self) {
+        match self {
+            Self::Byte(value) => value.zeroize(),
+            Self::Affine { a, b } => {
+                a.zeroize();
+                b.zeroize();
+            }
+            Self::Substitution(key) => key.zeroize(),
+            Self::None | Self::Bytes(_) => {}
+        }
+    }
 }
 
 /// A validated direction and parameters for a registered manual operation.
@@ -343,11 +358,11 @@ impl Execution {
             Rot47 => classical::apply(classical::Transform::Rot47, input, output),
             Rot5 => classical::apply(classical::Transform::Rot5, input, output),
             Substitution => {
-                let OperationParam::Substitution(table) = self.parameter else {
+                let OperationParam::Substitution(table) = &self.parameter else {
                     unreachable!("validated substitution key")
                 };
                 classical::apply_substitution(
-                    &table,
+                    table,
                     self.direction == Direction::Decode,
                     input,
                     output,
@@ -409,7 +424,7 @@ fn xor_byte(value: &str) -> Option<u8> {
     }
 }
 
-fn repeating_xor_key(value: &str) -> Option<Vec<u8>> {
+fn repeating_xor_key(value: &str) -> Option<Zeroizing<Vec<u8>>> {
     let bytes = if let Some(hex) = value
         .strip_prefix("hex:")
         .or_else(|| value.strip_prefix("0x"))
@@ -433,23 +448,23 @@ fn repeating_xor_key(value: &str) -> Option<Vec<u8>> {
         }
         value.as_bytes().to_vec()
     };
-    Some(bytes)
+    Some(Zeroizing::new(bytes))
 }
 
-fn letter_key(value: &str) -> Option<Vec<u8>> {
+fn letter_key(value: &str) -> Option<Zeroizing<Vec<u8>>> {
     if value.is_empty()
         || value.len() > classical::MAX_KEY_BYTES
         || !value.as_bytes().iter().all(u8::is_ascii_alphabetic)
     {
         return None;
     }
-    Some(
+    Some(Zeroizing::new(
         value
             .as_bytes()
             .iter()
             .map(|b| b.to_ascii_uppercase() - b'A')
             .collect(),
-    )
+    ))
 }
 
 fn affine_key(value: &str) -> Option<(u8, u8)> {

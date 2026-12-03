@@ -9,7 +9,7 @@ use crate::error::EntroxError;
 use crate::formats::{inspect_jwt, inspect_pem};
 use crate::intel::sampler::SampledInput;
 use crate::intel::solver::{
-    solve_auto_with_ledger, validate_auto_options, AutoResultEntry, SolverOptions,
+    solve_auto_with_ledger, validate_auto_options, AutoOutcome, AutoResultEntry, SolverOptions,
 };
 use crate::intel::stats::{analyze_bytes, is_unsafe_terminal_char};
 use crate::intel::{AnalysisStatus, BudgetLedger, MemReservation};
@@ -132,6 +132,52 @@ pub fn scan_and_peel(data: &[u8], opts: &SolverOptions) -> Result<ScanReport, En
 }
 
 /// Scan a verified prefix of the original input with the main analysis budget.
+pub fn scan_auto_outcome(
+    sampled: &mut SampledInput,
+    opts: &SolverOptions,
+    ledger: &BudgetLedger,
+    outcome: &mut AutoOutcome,
+) -> Result<Option<ScanReport>, EntroxError> {
+    if !opts.scan
+        || matches!(
+            outcome.status,
+            AnalysisStatus::Guardrail | AnalysisStatus::TruncatedByTimeout
+        )
+    {
+        return Ok(None);
+    }
+    let scan = scan_sampled_and_peel(sampled, opts, ledger);
+    outcome.budget = ledger.snapshot();
+    match scan {
+        Ok(report) => {
+            if matches!(
+                outcome.status,
+                AnalysisStatus::NoSolution | AnalysisStatus::Ambiguous
+            ) && !report.findings.is_empty()
+            {
+                outcome.status = AnalysisStatus::ScanOnly;
+                outcome.exit_code = 0;
+            }
+            Ok(Some(report))
+        }
+        Err(error @ EntroxError::Timeout) => {
+            outcome.status = AnalysisStatus::TruncatedByTimeout;
+            outcome.exit_code = error.exit_code();
+            outcome.warnings.push("scan timed out".into());
+            Ok(None)
+        }
+        Err(error @ EntroxError::Guardrail(guardrail)) => {
+            outcome.status = AnalysisStatus::Guardrail;
+            outcome.exit_code = error.exit_code();
+            outcome.warnings.push(guardrail.to_string());
+            outcome.guardrail = Some(guardrail);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Extract and peel tokens from the original input under the supplied ledger.
 pub fn scan_sampled_and_peel(
     sampled: &mut SampledInput,
     opts: &SolverOptions,

@@ -3,8 +3,6 @@ use std::io::{self, Read};
 
 use crate::{base64_codec, compression, hashing, registry::Operation, EntroxError};
 
-const MAX_STAGES: usize = 8;
-
 #[derive(Clone, Copy)]
 enum Stage {
     Base64Decode,
@@ -19,6 +17,8 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
+    pub const MAX_STAGES: usize = 8;
+
     pub fn for_hash(name: &str) -> Result<Self, EntroxError> {
         Ok(Self {
             hash: hashing::Algorithm::parse(name)?,
@@ -38,7 +38,7 @@ impl Pipeline {
 
         let mut pipeline = Self::default();
         for name in stages {
-            if pipeline.stages.len() == MAX_STAGES - 1 {
+            if pipeline.stages.len() == Self::MAX_STAGES - 1 {
                 return Err(EntroxError::Usage("pipeline exceeds eight stages"));
             }
             let stage = match Operation::by_recipe(name) {

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::error::{EntroxError, Guardrail};
 use crate::intel::langs::{best_latin_chi2_bytes, is_supported_lang_code};
@@ -83,6 +84,14 @@ pub struct JsonChainStep {
     pub direction: String,
     pub params: BTreeMap<String, String>,
     pub layer_confidence: f64,
+}
+
+impl Drop for JsonChainStep {
+    fn drop(&mut self) {
+        for value in self.params.values_mut() {
+            value.zeroize();
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -278,7 +287,8 @@ pub fn solve_auto_with_ledger(
     ledger: &BudgetLedger,
 ) -> Result<AutoOutcome, EntroxError> {
     validate_auto_options(opts)?;
-    let max_output_bytes = compute_expansion_cap(sampled.windows.total_bytes, opts.max_expansion);
+    let max_output_bytes = compute_expansion_cap(sampled.windows.total_bytes, opts.max_expansion)
+        .min(ledger.expansion_limit);
     let hint_tried = opts.hint.map(|h| h.spec().id.to_owned());
     let mut root_work = match ledger.try_reserve_mem(
         sampled

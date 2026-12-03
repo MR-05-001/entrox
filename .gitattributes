@@ -1,4 +1,10 @@
 docs/man/* text eol=lf
+crates/entrox-cli/docs/man/* text eol=lf
 docs/calibration-baseline.json text eol=lf
+crates/entrox-ui/assets/** -text
+crates/entrox-ui/assets.sha256 -text
+web/*.mjs text eol=lf
+web/*.html text eol=lf
+web/src/** text eol=lf
 crates/entrox-core/tests/fixtures/age_testkit/* -text
 fuzz/seeds/** -text

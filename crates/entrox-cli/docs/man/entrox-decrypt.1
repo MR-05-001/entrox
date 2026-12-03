@@ -1,0 +1,49 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH ENTROX-DECRYPT 1  "Entrox 0.1.0" "Entrox Reference"
+.SH NAME
+entrox\-decrypt \- Decrypt an age (default), Fernet, or experimental ENTX container with full verification
+.SH SYNOPSIS
+\fBentrox decrypt\fR [\fB\-\-envelope\fR] [\fB\-\-max\-memory\fR] [\fB\-\-allow\-expensive\-kdf\fR] [\fB\-\-allow\-partial\-output\fR] [\fB\-\-prompt\-key\fR] [\fB\-\-key\-file\fR] [\fB\-\-key\-stdin\fR] [\fB\-\-key\-env\fR] [\fB\-\-password\fR] [\fB\-i\fR|\fB\-\-input\fR] [\fB\-o\fR|\fB\-\-output\fR] [\fB\-f\fR|\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR]
+.SH DESCRIPTION
+Decrypt an age (default), Fernet, or experimental ENTX container with full verification
+.SH OPTIONS
+.TP
+\fB\-\-envelope\fR \fI<ENVELOPE>\fR [default: age]
+Envelope format: age (default), fernet, or entx (experimental opt\-in)
+.TP
+\fB\-\-max\-memory\fR \fI<SIZE>\fR [default: 512MiB]
+Maximum KDF/buffer memory allowed when decrypting untrusted headers (default: 512MiB)
+.TP
+\fB\-\-allow\-expensive\-kdf\fR
+Permit higher KDF cost profiles within hard memory caps
+.TP
+\fB\-\-allow\-partial\-output\fR
+Stream chunks to stdout before whole\-file EOF authentication (unsafe on pipes)
+.TP
+\fB\-\-prompt\-key\fR
+Prompt interactively for a passphrase or key
+.TP
+\fB\-\-key\-file\fR \fI<PATH>\fR
+Read credentials or age identities from a regular file
+.TP
+\fB\-\-key\-stdin\fR
+Read passphrase, raw key, or identities from stdin (requires \-i PATH)
+.TP
+\fB\-\-key\-env\fR \fI<VAR>\fR
+Read secret credential from an environment variable
+.TP
+\fB\-\-password\fR \fI<SECRET>\fR
+Inline passphrase (unsafe; leaks via process list; prefer \-\-prompt\-key or \-\-key\-file)
+.TP
+\fB\-i\fR, \fB\-\-input\fR \fI<INPUT>\fR [default: \-]
+Read a regular file, or use \*(Aq\-\*(Aq for stdin
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fI<OUTPUT>\fR [default: \-]
+Write atomically to a regular file, or stream to stdout with \*(Aq\-\*(Aq
+.TP
+\fB\-f\fR, \fB\-\-force\fR
+Allow file replacement (codecs/encrypt) or raw output to a terminal
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
